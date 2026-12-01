@@ -1330,12 +1330,12 @@ export async function dbPgGetPublicInfo(): Promise<{
            (SELECT data FROM cbt_docs WHERE collection = 'settings' AND id = 'main' LIMIT 1) AS settings,
            (SELECT count(*)::int FROM cbt_docs WHERE collection = 'admins') AS admin_count,
            (SELECT COALESCE(jsonb_agg(d.data), '[]'::jsonb) FROM (
-             SELECT data FROM cbt_docs WHERE collection = 'students' ORDER BY pos, id LIMIT 4
+             SELECT data FROM cbt_docs WHERE collection = 'students' ORDER BY pos, id LIMIT 1
            ) d) AS sample_students,
            (SELECT COALESCE(jsonb_agg(d.data), '[]'::jsonb) FROM (
              SELECT data FROM cbt_docs
              WHERE collection = 'teachers' AND COALESCE((data->>'isActive')::boolean, true) = true
-             ORDER BY pos, id LIMIT 4
+             ORDER BY pos, id LIMIT 1
            ) d) AS sample_teachers`
       );
       const row = rows[0];

@@ -517,7 +517,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
                       Akun Uji Coba Peserta (Password: <span className="font-mono">123</span>):
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      {publicInfo.sampleStudents.map((s) => (
+                      {publicInfo.sampleStudents.slice(0, 1).map((s) => (
                         <button
                           key={s.nis}
                           type="button"
@@ -598,7 +598,7 @@ export const LoginPortal: React.FC<LoginPortalProps> = ({
                       Akun Uji Coba Guru (Password: <span className="font-mono">guru123</span>):
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      {publicInfo.sampleTeachers.map((t) => (
+                      {publicInfo.sampleTeachers.slice(0, 1).map((t) => (
                         <button
                           key={t.nip}
                           type="button"

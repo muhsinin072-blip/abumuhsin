@@ -557,12 +557,12 @@ app.get('/api/public/info', async (_req, res, next) => {
           portalSlides: Array.isArray(s.portalSlides) ? s.portalSlides : [],
         },
         adminSetupRequired: !envPass && pgInfo.adminCount === 0,
-        sampleStudents: (pgInfo.sampleStudents as unknown as Student[]).map((st) => ({
+        sampleStudents: (pgInfo.sampleStudents as unknown as Student[]).slice(0, 1).map((st) => ({
           nis: st.nis,
           name: st.name,
           className: st.className,
         })),
-        sampleTeachers: (pgInfo.sampleTeachers as unknown as TeacherAccount[]).map((t) => ({
+        sampleTeachers: (pgInfo.sampleTeachers as unknown as TeacherAccount[]).slice(0, 1).map((t) => ({
           nip: t.nip,
           fullName: t.fullName,
           subject: t.subject,
@@ -588,14 +588,14 @@ app.get('/api/public/info', async (_req, res, next) => {
           portalSlides: Array.isArray(db.settings.portalSlides) ? db.settings.portalSlides : [],
         },
         adminSetupRequired: isAdminSetupRequired(),
-        sampleStudents: db.students.slice(0, 4).map((s) => ({
+        sampleStudents: db.students.slice(0, 1).map((s) => ({
           nis: s.nis,
           name: s.name,
           className: s.className,
         })),
         sampleTeachers: (db.teachers || [])
           .filter((t) => t.isActive)
-          .slice(0, 4)
+          .slice(0, 1)
           .map((t) => ({
             nip: t.nip,
             fullName: t.fullName,
