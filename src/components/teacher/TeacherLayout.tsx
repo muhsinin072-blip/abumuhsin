@@ -4,6 +4,10 @@ import {
   BookOpen,
   CalendarClock,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  ChevronsDown,
+  ChevronsUp,
   FileBarChart2,
   GraduationCap,
   LayoutDashboard,
@@ -90,6 +94,14 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileError, setProfileError] = useState('');
   const [profileNotice, setProfileNotice] = useState('');
+  const [menuScroll, setMenuScroll] = useState({ canUp: false, canDown: false });
+  const [mobileMenuScroll, setMobileMenuScroll] = useState({ canUp: false, canDown: false });
+  const [dashScroll, setDashScroll] = useState({ canUp: false, canDown: false });
+
+  const sidebarNavRef = useRef<HTMLElement | null>(null);
+  const mobileNavRef = useRef<HTMLElement | null>(null);
+  const mainScrollRef = useRef<HTMLDivElement | null>(null);
+  const mainContentRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setFullName(user.name);
@@ -100,6 +112,60 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   settingsRef.current = settings;
   const onSettingsSyncRef = useRef(onSettingsSync);
   onSettingsSyncRef.current = onSettingsSync;
+
+  const measureScroll = useCallback((el: HTMLElement | null) => {
+    if (!el) return { canUp: false, canDown: false };
+    return {
+      canUp: el.scrollTop > 4,
+      canDown: el.scrollTop + el.clientHeight < el.scrollHeight - 4,
+    };
+  }, []);
+
+  const syncMenuScroll = useCallback(() => {
+    const next = measureScroll(sidebarNavRef.current);
+    setMenuScroll((prev) =>
+      prev.canUp === next.canUp && prev.canDown === next.canDown ? prev : next
+    );
+  }, [measureScroll]);
+
+  const syncMobileMenuScroll = useCallback(() => {
+    const next = measureScroll(mobileNavRef.current);
+    setMobileMenuScroll((prev) =>
+      prev.canUp === next.canUp && prev.canDown === next.canDown ? prev : next
+    );
+  }, [measureScroll]);
+
+  const syncDashScroll = useCallback(() => {
+    const next = measureScroll(mainScrollRef.current);
+    setDashScroll((prev) =>
+      prev.canUp === next.canUp && prev.canDown === next.canDown ? prev : next
+    );
+  }, [measureScroll]);
+
+  const scrollElement = useCallback(
+    (
+      el: HTMLElement | null,
+      direction: 'top' | 'up' | 'down' | 'bottom',
+      stepRatio = 0.65,
+      minStep = 160
+    ) => {
+      if (!el) return;
+      if (direction === 'top') {
+        el.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+      if (direction === 'bottom') {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+        return;
+      }
+      const step = Math.max(minStep, Math.round(el.clientHeight * stepRatio));
+      el.scrollBy({
+        top: direction === 'up' ? -step : step,
+        behavior: 'smooth',
+      });
+    },
+    []
+  );
 
   const handleSettingsUpdate = useCallback((next?: Partial<SchoolSettings> | null) => {
     if (!next || typeof next !== 'object') return;
@@ -129,6 +195,58 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   useEffect(() => {
     applyCbtTheme(settings?.themeColor);
   }, [settings?.themeColor]);
+
+  useEffect(() => {
+    mainScrollRef.current?.scrollTo({ top: 0 });
+    const raf = window.requestAnimationFrame(() => {
+      syncMenuScroll();
+      syncDashScroll();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [activeTab, syncMenuScroll, syncDashScroll]);
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => {
+      syncMenuScroll();
+      syncDashScroll();
+      if (mobileMenuOpen) {
+        syncMobileMenuScroll();
+      }
+    });
+
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            syncMenuScroll();
+            syncDashScroll();
+            if (mobileMenuOpen) {
+              syncMobileMenuScroll();
+            }
+          })
+        : null;
+
+    if (observer) {
+      if (sidebarNavRef.current) observer.observe(sidebarNavRef.current);
+      if (mainScrollRef.current) observer.observe(mainScrollRef.current);
+      if (mainContentRef.current) observer.observe(mainContentRef.current);
+      if (mobileMenuOpen && mobileNavRef.current) observer.observe(mobileNavRef.current);
+    }
+
+    const handleResize = () => {
+      syncMenuScroll();
+      syncDashScroll();
+      if (mobileMenuOpen) {
+        syncMobileMenuScroll();
+      }
+    };
+    window.addEventListener('resize', handleResize);
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer?.disconnect();
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [activeTab, dashboard, mobileMenuOpen, syncMenuScroll, syncMobileMenuScroll, syncDashScroll]);
 
   useEffect(() => {
     loadDashboard();
@@ -207,69 +325,119 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   );
 
   return (
-    <div className="min-h-screen cbt-soft-canvas flex">
+    <div className="h-screen overflow-hidden cbt-soft-canvas flex">
       {/* Sidebar Desktop */}
       <aside
-        className={`hidden lg:flex w-64 shrink-0 flex-col justify-between border-r transition-colors ${
+        className={`hidden lg:flex w-64 h-full shrink-0 flex-col border-r transition-colors ${
           isLightSidebar
             ? 'cbt-sidebar-light-soft text-slate-700 border-slate-200/80'
             : 'cbt-sidebar-dark-soft text-slate-200 border-white/10'
         }`}
       >
-        <div>
-          <div
-            className={`px-5 py-5 border-b flex items-center gap-3 ${
-              isLightSidebar ? 'border-slate-200/80' : 'border-white/10'
-            }`}
-          >
-            {brandBadge}
-            <div className="min-w-0">
-              <p
-                className={`text-base font-bold truncate ${
-                  isLightSidebar ? 'text-slate-900' : 'text-white'
-                }`}
-              >
-                CandyCBT Guru
-              </p>
-              <p
-                className={`text-xs truncate ${
-                  isLightSidebar ? 'text-slate-500' : 'text-slate-300/80'
-                }`}
-              >
-                {user.subject || 'Pengampu Mapel'}
-              </p>
-            </div>
+        <div
+          className={`px-5 py-5 border-b flex items-center gap-3 shrink-0 ${
+            isLightSidebar ? 'border-slate-200/80' : 'border-white/10'
+          }`}
+        >
+          {brandBadge}
+          <div className="min-w-0">
+            <p
+              className={`text-base font-bold truncate ${
+                isLightSidebar ? 'text-slate-900' : 'text-white'
+              }`}
+            >
+              CandyCBT Guru
+            </p>
+            <p
+              className={`text-xs truncate ${
+                isLightSidebar ? 'text-slate-500' : 'text-slate-300/80'
+              }`}
+            >
+              {user.subject || 'Pengampu Mapel'}
+            </p>
           </div>
-
-          <nav className="p-3 space-y-1">
-            {navItems.map((item) => {
-              const Icon = item.icon;
-              const isActive = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
-                    isActive
-                      ? isLightSidebar
-                        ? 'bg-teal-50 text-teal-900 font-semibold ring-1 ring-teal-200/80'
-                        : 'bg-teal-600/25 text-white font-semibold ring-1 ring-teal-300/30'
-                      : isLightSidebar
-                        ? 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
-                        : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{item.label}</span>
-                </button>
-              );
-            })}
-          </nav>
         </div>
 
+        {/* Menu Scroll Bar */}
         <div
-          className={`p-4 border-t space-y-3 ${
+          className={`px-3 py-2 border-b flex items-center justify-between gap-2 shrink-0 ${
+            isLightSidebar ? 'border-slate-200/70' : 'border-white/10'
+          }`}
+        >
+          <span
+            className={`text-[11px] font-semibold uppercase tracking-wider px-1 ${
+              isLightSidebar ? 'text-slate-500' : 'text-slate-400'
+            }`}
+          >
+            Menu Guru
+          </span>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => scrollElement(sidebarNavRef.current, 'up', 0.55, 140)}
+              disabled={!menuScroll.canUp}
+              aria-label="Scroll menu guru ke atas"
+              title="Scroll menu ke atas"
+              className={`w-10 h-10 rounded-lg flex items-center justify-center border transition-colors focus-visible:outline-none focus-visible:ring-2 ${
+                isLightSidebar
+                  ? 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200 focus-visible:ring-teal-600 disabled:bg-slate-50 disabled:text-slate-300 disabled:border-slate-100 disabled:cursor-not-allowed'
+                  : 'border-white/15 bg-white/10 text-slate-100 hover:bg-white/20 focus-visible:ring-teal-300 disabled:bg-white/5 disabled:text-slate-500 disabled:border-white/5 disabled:cursor-not-allowed'
+              }`}
+            >
+              <ChevronUp className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => scrollElement(sidebarNavRef.current, 'down', 0.55, 140)}
+              disabled={!menuScroll.canDown}
+              aria-label="Scroll menu guru ke bawah"
+              title="Scroll menu ke bawah"
+              className={`w-10 h-10 rounded-lg flex items-center justify-center border transition-colors focus-visible:outline-none focus-visible:ring-2 ${
+                isLightSidebar
+                  ? 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200 focus-visible:ring-teal-600 disabled:bg-slate-50 disabled:text-slate-300 disabled:border-slate-100 disabled:cursor-not-allowed'
+                  : 'border-white/15 bg-white/10 text-slate-100 hover:bg-white/20 focus-visible:ring-teal-300 disabled:bg-white/5 disabled:text-slate-500 disabled:border-white/5 disabled:cursor-not-allowed'
+              }`}
+            >
+              <ChevronDown className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <nav
+          ref={sidebarNavRef}
+          onScroll={syncMenuScroll}
+          aria-label="Menu navigasi guru"
+          className={`flex-1 min-h-0 overflow-y-auto scroll-smooth p-3 space-y-1 ${
+            isLightSidebar ? 'cbt-scrollbar' : 'cbt-scrollbar-dark'
+          }`}
+        >
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            const isActive = activeTab === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveTab(item.id)}
+                className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                  isActive
+                    ? isLightSidebar
+                      ? 'bg-teal-50 text-teal-900 font-semibold ring-1 ring-teal-200/80'
+                      : 'bg-teal-600/25 text-white font-semibold ring-1 ring-teal-300/30'
+                    : isLightSidebar
+                      ? 'text-slate-600 hover:bg-slate-100/80 hover:text-slate-900'
+                      : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        <div
+          className={`p-4 border-t space-y-3 shrink-0 ${
             isLightSidebar ? 'border-slate-200/80' : 'border-white/10'
           }`}
         >
@@ -304,61 +472,118 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
-            className={`w-64 flex flex-col justify-between p-4 ${
+            className={`w-72 max-w-[85vw] h-full flex flex-col p-4 ${
               isLightSidebar ? 'cbt-sidebar-light-soft text-slate-800' : 'cbt-sidebar-dark-soft text-slate-200'
             }`}
           >
-            <div>
-              <div
-                className={`flex items-center justify-between pb-4 border-b ${
-                  isLightSidebar ? 'border-slate-200' : 'border-slate-800'
+            <div
+              className={`flex items-center justify-between pb-3 border-b shrink-0 ${
+                isLightSidebar ? 'border-slate-200' : 'border-white/10'
+              }`}
+            >
+              <span
+                className={`text-base font-bold ${
+                  isLightSidebar ? 'text-slate-900' : 'text-white'
                 }`}
               >
-                <span
-                  className={`text-base font-bold ${
-                    isLightSidebar ? 'text-slate-900' : 'text-white'
+                CandyCBT Guru
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(false)}
+                aria-label="Tutup menu guru"
+                className="w-10 h-10 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-200"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div
+              className={`py-2 border-b flex items-center justify-between gap-2 shrink-0 ${
+                isLightSidebar ? 'border-slate-200/80' : 'border-white/10'
+              }`}
+            >
+              <span
+                className={`text-[11px] font-semibold uppercase tracking-wider ${
+                  isLightSidebar ? 'text-slate-500' : 'text-slate-400'
+                }`}
+              >
+                Scroll Menu
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => scrollElement(mobileNavRef.current, 'up', 0.55, 140)}
+                  disabled={!mobileMenuScroll.canUp}
+                  aria-label="Scroll menu guru seluler ke atas"
+                  title="Scroll menu ke atas"
+                  className={`w-10 h-10 rounded-lg flex items-center justify-center border transition-colors ${
+                    isLightSidebar
+                      ? 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:bg-slate-50 disabled:text-slate-300 disabled:cursor-not-allowed'
+                      : 'border-white/15 bg-white/10 text-slate-100 hover:bg-white/20 disabled:bg-white/5 disabled:text-slate-500 disabled:cursor-not-allowed'
                   }`}
                 >
-                  CandyCBT Guru
-                </span>
-                <button type="button" onClick={() => setMobileMenuOpen(false)}>
-                  <X className="w-5 h-5 text-slate-400" />
+                  <ChevronUp className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollElement(mobileNavRef.current, 'down', 0.55, 140)}
+                  disabled={!mobileMenuScroll.canDown}
+                  aria-label="Scroll menu guru seluler ke bawah"
+                  title="Scroll menu ke bawah"
+                  className={`w-10 h-10 rounded-lg flex items-center justify-center border transition-colors ${
+                    isLightSidebar
+                      ? 'border-slate-200 bg-slate-100 text-slate-700 hover:bg-slate-200 disabled:bg-slate-50 disabled:text-slate-300 disabled:cursor-not-allowed'
+                      : 'border-white/15 bg-white/10 text-slate-100 hover:bg-white/20 disabled:bg-white/5 disabled:text-slate-500 disabled:cursor-not-allowed'
+                  }`}
+                >
+                  <ChevronDown className="w-4 h-4" />
                 </button>
               </div>
-              <nav className="mt-4 space-y-1">
-                {navItems.map((item) => {
-                  const Icon = item.icon;
-                  return (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTab(item.id);
-                        setMobileMenuOpen(false);
-                      }}
-                      className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
-                        activeTab === item.id
-                          ? 'bg-teal-700 text-white'
-                          : isLightSidebar
-                            ? 'text-slate-700 hover:bg-slate-100'
-                            : 'text-slate-300'
-                      }`}
-                    >
-                      <Icon className="w-4 h-4" />
-                      {item.label}
-                    </button>
-                  );
-                })}
-              </nav>
             </div>
+
+            <nav
+              ref={mobileNavRef}
+              onScroll={syncMobileMenuScroll}
+              aria-label="Menu navigasi guru seluler"
+              className={`mt-2 flex-1 min-h-0 overflow-y-auto scroll-smooth space-y-1 pr-1 ${
+                isLightSidebar ? 'cbt-scrollbar' : 'cbt-scrollbar-dark'
+              }`}
+            >
+              {navItems.map((item) => {
+                const Icon = item.icon;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setActiveTab(item.id);
+                      setMobileMenuOpen(false);
+                    }}
+                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium whitespace-nowrap ${
+                      activeTab === item.id
+                        ? 'bg-teal-700 text-white'
+                        : isLightSidebar
+                          ? 'text-slate-700 hover:bg-slate-100'
+                          : 'text-slate-300 hover:bg-white/10'
+                    }`}
+                  >
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </nav>
+
             <button
               type="button"
               onClick={onLogout}
-              className={`py-2 px-3 rounded-lg text-xs font-semibold ${
-                isLightSidebar ? 'bg-slate-100 text-slate-900' : 'bg-slate-800 text-white'
+              className={`mt-3 shrink-0 py-2.5 px-3 rounded-lg text-xs font-semibold flex items-center justify-center gap-2 ${
+                isLightSidebar ? 'bg-slate-100 text-slate-900' : 'bg-white/10 text-white'
               }`}
             >
-              Keluar
+              <LogOut className="w-3.5 h-3.5" />
+              Keluar Panel Guru
             </button>
           </div>
           <div className="flex-1 bg-slate-950/60" onClick={() => setMobileMenuOpen(false)} />
@@ -366,13 +591,14 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
       )}
 
       {/* Main Content */}
-      <div className="flex-1 flex flex-col min-w-0">
-        <header className="cbt-header-soft px-6 py-3.5 flex items-center justify-between gap-4">
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+        <header className="cbt-header-soft shrink-0 px-4 sm:px-6 py-3.5 flex items-center justify-between gap-4">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
-              className="lg:hidden p-1.5 rounded-lg border border-slate-300 text-slate-700"
+              aria-label="Buka menu navigasi guru"
+              className="lg:hidden w-10 h-10 flex items-center justify-center rounded-lg border border-slate-300 text-slate-700 shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -404,7 +630,7 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
             <button
               type="button"
               onClick={() => setActiveTab('monitoring')}
-              className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
             >
               <Activity className="w-3.5 h-3.5 text-teal-300" />
               Pantau Ujian Live
@@ -412,7 +638,12 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
           </div>
         </header>
 
-        <main className="flex-1 p-6 max-w-7xl w-full mx-auto">
+        <div
+          ref={mainScrollRef}
+          onScroll={syncDashScroll}
+          className="flex-1 min-h-0 overflow-y-auto scroll-smooth cbt-scrollbar"
+        >
+          <main ref={mainContentRef} className="p-4 sm:p-6 pb-24 max-w-7xl w-full mx-auto">
           {activeTab === 'overview' && (
             <div className="space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-4">
@@ -735,7 +966,56 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
               </form>
             </div>
           )}
-        </main>
+          </main>
+        </div>
+
+        {/* Floating Dashboard Scroll Controls */}
+        <div
+          aria-label="Kontrol scroll dasbor guru"
+          className="absolute bottom-5 right-5 z-30 flex flex-col gap-1 rounded-xl border border-slate-200/90 bg-white/95 backdrop-blur-md shadow-lg p-1.5"
+        >
+          <button
+            type="button"
+            onClick={() => scrollElement(mainScrollRef.current, 'top')}
+            disabled={!dashScroll.canUp}
+            aria-label="Scroll dasbor guru ke paling atas"
+            title="Ke paling atas"
+            className="w-10 h-10 rounded-lg flex items-center justify-center text-slate-700 hover:bg-teal-50 hover:text-teal-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:text-slate-300 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+          >
+            <ChevronsUp className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => scrollElement(mainScrollRef.current, 'up', 0.65, 320)}
+            disabled={!dashScroll.canUp}
+            aria-label="Scroll dasbor guru ke atas"
+            title="Gulir dasbor ke atas"
+            className="w-10 h-10 rounded-lg flex items-center justify-center text-slate-700 hover:bg-teal-50 hover:text-teal-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:text-slate-300 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+          >
+            <ChevronUp className="w-4 h-4" />
+          </button>
+          <div className="h-px bg-slate-200/80 mx-1" />
+          <button
+            type="button"
+            onClick={() => scrollElement(mainScrollRef.current, 'down', 0.65, 320)}
+            disabled={!dashScroll.canDown}
+            aria-label="Scroll dasbor guru ke bawah"
+            title="Gulir dasbor ke bawah"
+            className="w-10 h-10 rounded-lg flex items-center justify-center text-slate-700 hover:bg-teal-50 hover:text-teal-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:text-slate-300 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+          >
+            <ChevronDown className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => scrollElement(mainScrollRef.current, 'bottom')}
+            disabled={!dashScroll.canDown}
+            aria-label="Scroll dasbor guru ke paling bawah"
+            title="Ke paling bawah"
+            className="w-10 h-10 rounded-lg flex items-center justify-center text-slate-700 hover:bg-teal-50 hover:text-teal-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-600 disabled:text-slate-300 disabled:hover:bg-transparent disabled:cursor-not-allowed"
+          >
+            <ChevronsDown className="w-4 h-4" />
+          </button>
+        </div>
       </div>
     </div>
   );
