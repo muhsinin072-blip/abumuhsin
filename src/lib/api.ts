@@ -471,6 +471,7 @@ export interface StudentExamListItem {
 }
 
 export interface StartExamResponse {
+  serverNow?: string;
   session: {
     id: string;
     examId: string;

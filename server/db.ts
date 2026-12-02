@@ -1455,7 +1455,10 @@ export async function dbPgGetStudentExamsContext(studentId: string): Promise<{
              'kkm', CASE WHEN (data->>'kkm') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (data->>'kkm')::numeric ELSE 75 END,
              'questionCount', jsonb_array_length(COALESCE(data->'questions', '[]'::jsonb))
            )), '[]'::jsonb) FROM cbt_docs WHERE collection = 'banks') AS banks_meta,
-           (SELECT COALESCE(jsonb_agg(data), '[]'::jsonb) FROM cbt_docs WHERE collection = 'sessions' AND data->>'studentId' = $1) AS sessions,
+           (SELECT COALESCE(jsonb_agg(data ORDER BY
+             CASE WHEN data->>'status' = 'SEDANG_UJIAN' THEN 2 WHEN data->>'status' = 'TERBLOKIR' THEN 1 ELSE 0 END ASC,
+             COALESCE(data->>'startedAt', '') ASC
+           ), '[]'::jsonb) FROM cbt_docs WHERE collection = 'sessions' AND data->>'studentId' = $1) AS sessions,
            (SELECT COALESCE(jsonb_agg(d.data), '[]'::jsonb) FROM (
              SELECT data FROM cbt_docs WHERE collection = 'broadcasts' ORDER BY pos, id LIMIT 5
            ) d) AS broadcasts`,
@@ -1546,7 +1549,11 @@ export async function dbPgGetStartExamContext(
             JOIN cbt_docs e ON e.collection = 'exams' AND e.id = $2
             WHERE b.collection = 'banks' AND b.id = e.data->>'bankId'
             LIMIT 1) AS bank_data,
-           (SELECT data FROM cbt_docs WHERE collection = 'sessions' AND data->>'studentId' = $1 AND data->>'examId' = $2 LIMIT 1) AS session_data`,
+           (SELECT data FROM cbt_docs
+            WHERE collection = 'sessions' AND data->>'studentId' = $1 AND data->>'examId' = $2
+            ORDER BY CASE WHEN data->>'status' = 'SEDANG_UJIAN' THEN 0 WHEN data->>'status' = 'TERBLOKIR' THEN 1 ELSE 2 END ASC,
+                     COALESCE(data->>'startedAt', '') DESC
+            LIMIT 1) AS session_data`,
         [studentId, examId]
       );
       const row = rows[0];
@@ -2287,4 +2294,151 @@ export async function dbPgMarkStaleSessionsOffline(cutoffIso: string): Promise<{
     throw err;
   }
 }
+
+export async function dbPgDeleteSessionById(sessionId: string): Promise<{
+  deleted: boolean;
+  studentId?: string;
+  examId?: string;
+  version: number | null;
+} | null> {
+  if (!getIsUsingPostgres() || !pgPool) return null;
+  try {
+    return await withPgRetry(async () => {
+      await ensurePgSchema();
+      const { rows } = await pgPool!.query<{
+        deleted_data: Record<string, unknown> | null;
+        version: string | null;
+      }>(
+        `WITH del AS (
+           DELETE FROM cbt_docs
+           WHERE collection = 'sessions' AND id = $1
+           RETURNING data
+         ),
+         ev_stu AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'student:' || (data->>'studentId'), 'admin:command',
+             jsonb_build_object('action', 'RESET_LOGIN', 'sessionId', data->>'id')
+           FROM del
+         ),
+         ev_stu_exams AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'students', 'exams:updated', jsonb_build_object('examId', data->>'examId')
+           FROM del
+         ),
+         ev_staff AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'staff', 'session:removed', jsonb_build_object('sessionId', data->>'id')
+           FROM del
+         ),
+         ev_res AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'staff', 'sync:results', jsonb_build_object('sessionId', data->>'id', 'examId', data->>'examId')
+           FROM del
+         ),
+         ver AS (
+           INSERT INTO cbt_meta (key, value)
+           SELECT 'docs_version', '1' WHERE EXISTS (SELECT 1 FROM del)
+           ON CONFLICT (key) DO UPDATE
+           SET value = ((CASE WHEN cbt_meta.value ~ '^[0-9]+$' THEN cbt_meta.value::bigint ELSE 0 END) + 1)::text
+           RETURNING value
+         )
+         SELECT
+           (SELECT data FROM del LIMIT 1) AS deleted_data,
+           (SELECT value FROM ver LIMIT 1) AS version`,
+        [sessionId]
+      );
+      const row = rows[0];
+      if (!row?.deleted_data) {
+        return { deleted: false, version: null };
+      }
+      return {
+        deleted: true,
+        studentId: typeof row.deleted_data.studentId === 'string' ? row.deleted_data.studentId : undefined,
+        examId: typeof row.deleted_data.examId === 'string' ? row.deleted_data.examId : undefined,
+        version: row.version ? Number(row.version) : null,
+      };
+    });
+  } catch (err) {
+    if (pgFailedOver || shouldFailoverPgError(err)) {
+      activatePgFailover(err);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function dbPgResetZeroSessions(params: {
+  examId?: string;
+  allowedExamIds?: string[] | null;
+}): Promise<{
+  removedIds: string[];
+  version: number | null;
+} | null> {
+  if (!getIsUsingPostgres() || !pgPool) return null;
+  try {
+    return await withPgRetry(async () => {
+      await ensurePgSchema();
+      const examFilter = params.examId && params.examId !== 'ALL' ? params.examId : null;
+      const allowedArr = Array.isArray(params.allowedExamIds) ? params.allowedExamIds : null;
+      const { rows } = await pgPool!.query<{
+        removed_ids: string[];
+        version: string | null;
+      }>(
+        `WITH del AS (
+           DELETE FROM cbt_docs
+           WHERE collection = 'sessions'
+             AND data->>'status' = 'SELESAI'
+             AND COALESCE((data->>'finalScore')::numeric, 0) = 0
+             AND ($1::text IS NULL OR data->>'examId' = $1)
+             AND ($2::text[] IS NULL OR data->>'examId' = ANY($2))
+           RETURNING id, data
+         ),
+         ev_stu AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'student:' || (data->>'studentId'), 'admin:command',
+             jsonb_build_object('action', 'RESET_LOGIN', 'sessionId', id)
+           FROM del
+         ),
+         ev_staff AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'staff', 'session:removed', jsonb_build_object('sessionId', id)
+           FROM del
+         ),
+         ev_res AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'staff', 'sync:results', jsonb_build_object('action', 'reset_zero')
+           WHERE EXISTS (SELECT 1 FROM del)
+         ),
+         ev_all_stu AS (
+           INSERT INTO cbt_events (audience, event, payload)
+           SELECT 'students', 'exams:updated', jsonb_build_object('action', 'reset_zero')
+           WHERE EXISTS (SELECT 1 FROM del)
+         ),
+         ver AS (
+           INSERT INTO cbt_meta (key, value)
+           SELECT 'docs_version', '1' WHERE EXISTS (SELECT 1 FROM del)
+           ON CONFLICT (key) DO UPDATE
+           SET value = ((CASE WHEN cbt_meta.value ~ '^[0-9]+$' THEN cbt_meta.value::bigint ELSE 0 END) + 1)::text
+           RETURNING value
+         )
+         SELECT
+           COALESCE((SELECT array_agg(id) FROM del), ARRAY[]::text[]) AS removed_ids,
+           (SELECT value FROM ver LIMIT 1) AS version`,
+        [examFilter, allowedArr]
+      );
+      const row = rows[0];
+      return {
+        removedIds: Array.isArray(row?.removed_ids) ? row.removed_ids : [],
+        version: row?.version ? Number(row.version) : null,
+      };
+    });
+  } catch (err) {
+    if (pgFailedOver || shouldFailoverPgError(err)) {
+      activatePgFailover(err);
+      return null;
+    }
+    throw err;
+  }
+}
+
 

@@ -23,6 +23,7 @@ import type { CbtDatabase, StoreContext } from './store.ts';
 import {
   classifyDbError,
   dbCheckHealth,
+  dbPgDeleteSessionById,
   dbPgFindDocById,
   dbPgFinishStudentSession,
   dbPgGetPublicInfo,
@@ -32,6 +33,7 @@ import {
   dbPgInsertOrResumeSession,
   dbPgMarkStaleSessionsOffline,
   dbPgReportViolation,
+  dbPgResetZeroSessions,
   dbPgSaveStudentAnswers,
   dbPgStudentHeartbeat,
   dbPgStudentLoginLookup,
@@ -1371,6 +1373,7 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
         }
         store.syncCachedSession(session, persisted.version);
         res.json({
+          serverNow: new Date().toISOString(),
           session: {
             id: session.id,
             examId: session.examId,
@@ -1476,6 +1479,7 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
       }
 
       res.json({
+        serverNow: new Date().toISOString(),
         session: {
           id: session.id,
           examId: session.examId,
@@ -3166,7 +3170,8 @@ app.get('/api/admin/monitoring', requireAuth, requireStaff, (req: AuthenticatedR
   });
 });
 
-app.post('/api/admin/sessions/:sessionId/action', requireAuth, requireStaff, (req: AuthenticatedRequest, res) => {
+app.post('/api/admin/sessions/:sessionId/action', requireAuth, requireStaff, async (req: AuthenticatedRequest, res, next) => {
+  try {
   const db = store.getDb();
   const session = db.sessions.find((s) => s.id === req.params.sessionId);
   if (!session) {
@@ -3236,6 +3241,7 @@ app.post('/api/admin/sessions/:sessionId/action', requireAuth, requireStaff, (re
       action: 'ADD_TIME',
       sessionId: session.id,
       endsAt: newEnd,
+      serverNow: new Date().toISOString(),
       minutes,
     });
     sendToAdmins('session:updated', session);
@@ -3244,19 +3250,36 @@ app.post('/api/admin/sessions/:sessionId/action', requireAuth, requireStaff, (re
   }
 
   if (action === 'RESET_LOGIN') {
-    const idx = db.sessions.findIndex((s) => s.id === session.id);
     const stuId = session.studentId;
+    const examId = session.examId;
+    if (getIsUsingPostgres()) {
+      const pgDel = await dbPgDeleteSessionById(session.id);
+      if (pgDel) {
+        if (pgDel.deleted) {
+          store.removeCachedSessions([session.id], pgDel.version);
+        }
+        res.json({ ok: true, removedSessionId: session.id });
+        return;
+      }
+    }
+
+    const idx = db.sessions.findIndex((s) => s.id === session.id);
     if (idx !== -1) {
       db.sessions.splice(idx, 1);
       store.commit();
     }
     sendToStudent(stuId, 'admin:command', { action: 'RESET_LOGIN', sessionId: session.id });
+    broadcastToAllStudents('exams:updated', { examId });
     sendToAdmins('session:removed', { sessionId: session.id });
+    sendToAdmins('sync:results', { sessionId: session.id, examId });
     res.json({ ok: true, removedSessionId: session.id });
     return;
   }
 
   res.status(400).json({ error: 'Aksi proktor tidak dikenali.' });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/admin/broadcast', requireAuth, requireStaff, (req: AuthenticatedRequest, res) => {
@@ -3329,6 +3352,76 @@ app.get('/api/admin/results', requireAuth, requireStaff, (req: AuthenticatedRequ
     violations: scopedViolations,
     settings: db.settings,
   });
+});
+
+app.post('/api/admin/results/reset-zero', requireAuth, requireStaff, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const db = store.getDb();
+    const examId = typeof req.body?.examId === 'string' ? req.body.examId.trim() : '';
+    const guruMode = isGuruUser(req.user);
+    const ownedBankIds = guruMode ? getOwnedBankIds(db, req.user!) : null;
+    const allowedExamIds = ownedBankIds
+      ? db.exams.filter((e) => ownedBankIds.has(e.bankId)).map((e) => e.id)
+      : null;
+
+    if (examId && examId !== 'ALL' && allowedExamIds && !allowedExamIds.includes(examId)) {
+      res.status(403).json({ error: 'Anda hanya dapat mereset hasil ujian mata pelajaran Anda.' });
+      return;
+    }
+
+    if (getIsUsingPostgres()) {
+      const pgRes = await dbPgResetZeroSessions({
+        examId: examId || undefined,
+        allowedExamIds,
+      });
+      if (pgRes) {
+        if (pgRes.removedIds.length > 0) {
+          store.removeCachedSessions(pgRes.removedIds, pgRes.version);
+        }
+        res.json({
+          ok: true,
+          resetCount: pgRes.removedIds.length,
+          message:
+            pgRes.removedIds.length > 0
+              ? `Berhasil mereset ${pgRes.removedIds.length} sesi peserta bernilai 0.0. Peserta dapat login kembali untuk mengerjakan ujian.`
+              : 'Tidak ada sesi selesai dengan nilai 0.0 yang perlu direset.',
+        });
+        return;
+      }
+    }
+
+    const allowedSet = allowedExamIds ? new Set(allowedExamIds) : null;
+    const toRemove = db.sessions.filter(
+      (s) =>
+        s.status === 'SELESAI' &&
+        Number(s.finalScore || 0) === 0 &&
+        (!examId || examId === 'ALL' || s.examId === examId) &&
+        (!allowedSet || allowedSet.has(s.examId))
+    );
+
+    if (toRemove.length > 0) {
+      const removeIds = new Set(toRemove.map((s) => s.id));
+      db.sessions = db.sessions.filter((s) => !removeIds.has(s.id));
+      store.commit();
+      for (const s of toRemove) {
+        sendToStudent(s.studentId, 'admin:command', { action: 'RESET_LOGIN', sessionId: s.id });
+        sendToAdmins('session:removed', { sessionId: s.id });
+      }
+      broadcastToAllStudents('exams:updated', { action: 'reset_zero' });
+      sendToAdmins('sync:results', { action: 'reset_zero' });
+    }
+
+    res.json({
+      ok: true,
+      resetCount: toRemove.length,
+      message:
+        toRemove.length > 0
+          ? `Berhasil mereset ${toRemove.length} sesi peserta bernilai 0.0. Peserta dapat login kembali untuk mengerjakan ujian.`
+          : 'Tidak ada sesi selesai dengan nilai 0.0 yang perlu direset.',
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 app.post('/api/admin/results/:sessionId/grade-essay', requireAuth, requireStaff, (req: AuthenticatedRequest, res) => {

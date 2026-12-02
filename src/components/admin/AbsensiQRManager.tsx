@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import jsQR from 'jsqr';
 import QRCode from 'qrcode';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
@@ -21,6 +22,7 @@ import {
   Search,
   Trash2,
   UserCheck,
+  XCircle,
 } from 'lucide-react';
 import { apiFetch, createCbtWebSocket } from '../../lib/api';
 import type { AdminAttendanceResponse, PurgeDatabaseResponse } from '../../lib/api';
@@ -165,6 +167,9 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
   const [scanFeedback, setScanFeedback] = useState<{
     type: 'success' | 'duplicate' | 'error';
     text: string;
+    studentName?: string;
+    className?: string;
+    status?: AttendanceStatus;
   } | null>(null);
 
   // Purge attendance modal (Admin only)
@@ -201,6 +206,32 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
   const lastScanRef = useRef<{ code: string; ts: number }>({ code: '', ts: 0 });
   const processingScanRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
+  const scanFeedbackTimerRef = useRef<number | null>(null);
+
+  const showScanFeedback = useCallback(
+    (
+      feedback: {
+        type: 'success' | 'duplicate' | 'error';
+        text: string;
+        studentName?: string;
+        className?: string;
+        status?: AttendanceStatus;
+      } | null
+    ) => {
+      if (scanFeedbackTimerRef.current !== null) {
+        window.clearTimeout(scanFeedbackTimerRef.current);
+        scanFeedbackTimerRef.current = null;
+      }
+      setScanFeedback(feedback);
+      if (feedback) {
+        scanFeedbackTimerRef.current = window.setTimeout(() => {
+          setScanFeedback(null);
+          scanFeedbackTimerRef.current = null;
+        }, 3500);
+      }
+    },
+    []
+  );
 
   const computedRange = useMemo(() => {
     if (period === 'weekly') return getWeekBounds(date);
@@ -358,9 +389,12 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
         });
 
         playBeep(true);
-        setScanFeedback({
+        showScanFeedback({
           type: res.duplicate ? 'duplicate' : 'success',
           text: res.message,
+          studentName: res.record.studentName,
+          className: res.record.className,
+          status: res.record.status,
         });
 
         const inRange =
@@ -373,7 +407,7 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
         }
       } catch (err) {
         playBeep(false);
-        setScanFeedback({
+        showScanFeedback({
           type: 'error',
           text: err instanceof Error ? err.message : 'Gagal memproses scan QR Code.',
         });
@@ -389,6 +423,7 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
       scanDate,
       scanStatusMode,
       selectedExamId,
+      showScanFeedback,
     ]
   );
 
@@ -501,11 +536,14 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
     };
   }, [cameraActive, submitQrScan]);
 
-  // Cleanup camera on unmount
+  // Cleanup camera & feedback timer on unmount
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (scanFeedbackTimerRef.current !== null) {
+        window.clearTimeout(scanFeedbackTimerRef.current);
+      }
       stopCamera();
     };
   }, [stopCamera]);
@@ -514,7 +552,7 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    setScanFeedback(null);
+    showScanFeedback(null);
 
     try {
       const url = URL.createObjectURL(file);
@@ -541,7 +579,7 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
       });
 
       if (!decoded || !decoded.data) {
-        setScanFeedback({
+        showScanFeedback({
           type: 'error',
           text: 'QR Code tidak terdeteksi pada gambar tersebut. Pastikan gambar jelas dan tidak terpotong.',
         });
@@ -550,7 +588,7 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
 
       await submitQrScan(decoded.data, 'QR_IMAGE');
     } catch (err) {
-      setScanFeedback({
+      showScanFeedback({
         type: 'error',
         text: err instanceof Error ? err.message : 'Gagal membaca QR dari file gambar.',
       });
@@ -1265,6 +1303,68 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
                   </p>
                 </div>
               )}
+
+              {/* Centered Scan Result Overlay inside QR Frame */}
+              {scanFeedback && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  onClick={() => showScanFeedback(null)}
+                  className="absolute inset-0 z-20 flex items-center justify-center p-4 bg-transparent cursor-pointer"
+                >
+                  <div
+                    className={`w-full max-w-[330px] rounded-2xl border-2 px-5 py-5 text-center shadow-2xl backdrop-blur-md text-white drop-shadow-sm ${
+                      scanFeedback.type === 'success'
+                        ? 'bg-emerald-600/55 border-emerald-300/85'
+                        : scanFeedback.type === 'duplicate'
+                          ? 'bg-amber-500/55 border-amber-200/85'
+                          : 'bg-red-600/55 border-red-300/85'
+                    }`}
+                  >
+                    {scanFeedback.type === 'success' ? (
+                      <CheckCircle2 className="w-12 h-12 mx-auto mb-2 text-emerald-100 drop-shadow" />
+                    ) : scanFeedback.type === 'duplicate' ? (
+                      <AlertTriangle className="w-12 h-12 mx-auto mb-2 text-amber-100 drop-shadow" />
+                    ) : (
+                      <XCircle className="w-12 h-12 mx-auto mb-2 text-red-100 drop-shadow" />
+                    )}
+
+                    <p className="text-lg sm:text-xl font-extrabold tracking-wide uppercase">
+                      {scanFeedback.type === 'success'
+                        ? `BERHASIL ABSEN • ${scanFeedback.status || 'HADIR'}`
+                        : scanFeedback.type === 'duplicate'
+                          ? `SUDAH TERCATAT • ${scanFeedback.status || 'HADIR'}`
+                          : 'SCAN QR GAGAL'}
+                    </p>
+
+                    {scanFeedback.studentName ? (
+                      <div className="mt-2 space-y-0.5">
+                        <p className="text-xl sm:text-2xl font-black leading-tight break-words">
+                          {scanFeedback.studentName}
+                        </p>
+                        {scanFeedback.className && (
+                          <p className="text-sm sm:text-base font-bold opacity-95">
+                            {scanFeedback.className}
+                          </p>
+                        )}
+                        {scanFeedback.type === 'duplicate' && (
+                          <p className="text-xs sm:text-sm font-semibold opacity-90 pt-1">
+                            {scanFeedback.text}
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="mt-2 text-sm sm:text-base font-semibold leading-snug">
+                        {scanFeedback.text}
+                      </p>
+                    )}
+
+                    <p className="mt-3 text-[11px] font-semibold uppercase tracking-wider opacity-80">
+                      Ketuk untuk menutup
+                    </p>
+                  </div>
+                </div>
+              )}
             </div>
 
             {cameraError && (
@@ -1329,22 +1429,6 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
                     </option>
                   ))}
                 </select>
-              </div>
-            )}
-
-            {/* Scan Result Feedback */}
-            {scanFeedback && (
-              <div
-                className={`p-3.5 rounded-lg border text-xs font-semibold flex items-start gap-2 ${
-                  scanFeedback.type === 'success'
-                    ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                    : scanFeedback.type === 'duplicate'
-                      ? 'bg-amber-50 border-amber-200 text-amber-900'
-                      : 'bg-red-50 border-red-200 text-red-900'
-                }`}
-              >
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>{scanFeedback.text}</span>
               </div>
             )}
 

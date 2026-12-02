@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Download, FileSpreadsheet, FileText, Pencil, ShieldAlert, Trash2 } from 'lucide-react';
+import { Download, FileSpreadsheet, FileText, Pencil, RotateCcw, ShieldAlert, Trash2 } from 'lucide-react';
 import { apiFetch, createCbtWebSocket } from '../../lib/api';
 import type { AdminResultsResponse, EnrichedResultSession, PurgeDatabaseResponse } from '../../lib/api';
 import { exportResultsCSV } from '../../lib/csv';
@@ -35,6 +35,15 @@ export const HasilLaporan: React.FC<HasilLaporanProps> = ({ userRole = 'admin' }
   const [purgeConfirmText, setPurgeConfirmText] = useState('');
   const [purging, setPurging] = useState(false);
   const [purgeError, setPurgeError] = useState('');
+
+  // Reset zero-score or individual session modal
+  const [resetTarget, setResetTarget] = useState<
+    | { mode: 'single'; session: EnrichedResultSession }
+    | { mode: 'zero'; count: number }
+    | null
+  >(null);
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState('');
 
   const loadResults = useCallback(async (silent = false) => {
     if (!silent) {
@@ -92,6 +101,45 @@ export const HasilLaporan: React.FC<HasilLaporanProps> = ({ userRole = 'admin' }
     const passed = filteredResults.filter((r) => r.finalScore >= r.kkm).length;
     return { avg, max, min, passed };
   }, [filteredResults]);
+
+  const zeroScoreCount = useMemo(
+    () => filteredResults.filter((r) => r.status === 'SELESAI' && Number(r.finalScore || 0) === 0).length,
+    [filteredResults]
+  );
+
+  const handleConfirmReset = async () => {
+    if (!resetTarget) return;
+    setResetError('');
+    setResetting(true);
+    try {
+      if (resetTarget.mode === 'single') {
+        const target = resetTarget.session;
+        await apiFetch(`/api/admin/sessions/${target.id}/action`, {
+          method: 'POST',
+          body: JSON.stringify({ action: 'RESET_LOGIN' }),
+        });
+        setResetTarget(null);
+        setNotice(
+          `Sesi ujian ${target.studentName} (${target.subject}) berhasil direset. Peserta dapat login kembali untuk mengerjakan.`
+        );
+      } else {
+        const res = await apiFetch<{ ok: boolean; resetCount: number; message: string }>(
+          '/api/admin/results/reset-zero',
+          {
+            method: 'POST',
+            body: JSON.stringify({ examId: selectedExamId }),
+          }
+        );
+        setResetTarget(null);
+        setNotice(res.message);
+      }
+      void loadResults(true);
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Gagal mereset sesi ujian.');
+    } finally {
+      setResetting(false);
+    }
+  };
 
   const openEssayModal = (session: EnrichedResultSession) => {
     setEssayModalError('');
@@ -224,6 +272,19 @@ export const HasilLaporan: React.FC<HasilLaporanProps> = ({ userRole = 'admin' }
               <Download className="w-4 h-4" />
               Export CSV
             </button>
+            {zeroScoreCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setResetError('');
+                  setResetTarget({ mode: 'zero', count: zeroScoreCount });
+                }}
+                className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-sm font-semibold whitespace-nowrap transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" />
+                Reset Nilai 0.0 ({zeroScoreCount})
+              </button>
+            )}
             {!isGuru && (data.results.length > 0 || data.violations.length > 0) && (
               <button
                 type="button"
@@ -356,7 +417,7 @@ export const HasilLaporan: React.FC<HasilLaporanProps> = ({ userRole = 'admin' }
                         <span className="text-amber-700">REMEDIAL</span>
                       )}
                     </td>
-                    <td className="py-3 px-4 text-right">
+                    <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
                       {r.essayItems.length > 0 && (
                         <button
                           type="button"
@@ -367,6 +428,18 @@ export const HasilLaporan: React.FC<HasilLaporanProps> = ({ userRole = 'admin' }
                           Koreksi Esai
                         </button>
                       )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetError('');
+                          setResetTarget({ mode: 'single', session: r });
+                        }}
+                        title="Reset sesi agar peserta dapat mengerjakan ulang"
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Reset
+                      </button>
                     </td>
                   </tr>
                 ))
@@ -485,6 +558,55 @@ export const HasilLaporan: React.FC<HasilLaporanProps> = ({ userRole = 'admin' }
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Reset Session / Reset 0.0 Modal */}
+      {resetTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="max-w-md w-full bg-white rounded-xl border border-amber-200 overflow-hidden">
+            <div className="px-6 py-4 bg-amber-600 text-white">
+              <h3 className="text-base font-bold">
+                {resetTarget.mode === 'zero'
+                  ? `Reset ${resetTarget.count} Sesi Nilai 0.0`
+                  : `Reset Ujian — ${resetTarget.session.studentName}`}
+              </h3>
+            </div>
+            <div className="p-6 space-y-4">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {resetTarget.mode === 'zero'
+                  ? `Seluruh ${resetTarget.count} sesi peserta yang berstatus Selesai dengan nilai akhir 0.0${
+                      selectedExam ? ` pada mapel ${selectedExam.subject}` : ''
+                    } akan direset. Peserta dengan nilai di atas 0.0 tetap aman dan tidak berubah.`
+                  : `Sesi ujian ${resetTarget.session.studentName} (${resetTarget.session.subject}, nilai saat ini ${resetTarget.session.finalScore.toFixed(
+                      1
+                    )}) akan dihapus agar peserta dapat login dan mengerjakan ujian dari awal.`}
+              </p>
+              {resetError && (
+                <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-medium">
+                  {resetError}
+                </div>
+              )}
+              <div className="flex justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  disabled={resetting}
+                  onClick={() => setResetTarget(null)}
+                  className="px-4 py-2 rounded-lg border border-slate-300 text-sm font-semibold text-slate-700"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  disabled={resetting}
+                  onClick={() => void handleConfirmReset()}
+                  className="px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:bg-slate-300 text-white text-sm font-semibold"
+                >
+                  {resetting ? 'Mereset...' : 'Ya, Reset Sekarang'}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

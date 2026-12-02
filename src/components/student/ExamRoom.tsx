@@ -59,8 +59,23 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
   const [blockReason, setBlockReason] = useState(initialData.session.lastViolationReason || '');
   const [warningToast, setWarningToast] = useState<string>('');
   const [broadcastNotice, setBroadcastNotice] = useState<BroadcastNotice | null>(null);
+  const clockOffsetMsRef = useRef<number>(
+    initialData.serverNow && !Number.isNaN(Date.parse(initialData.serverNow))
+      ? new Date(initialData.serverNow).getTime() - Date.now()
+      : 0
+  );
   const [remainingSeconds, setRemainingSeconds] = useState<number>(() =>
-    Math.max(0, Math.floor((new Date(initialData.session.endsAt).getTime() - Date.now()) / 1000))
+    Math.max(
+      0,
+      Math.floor(
+        (new Date(initialData.session.endsAt).getTime() -
+          (Date.now() +
+            (initialData.serverNow && !Number.isNaN(Date.parse(initialData.serverNow))
+              ? new Date(initialData.serverNow).getTime() - Date.now()
+              : 0))) /
+          1000
+      )
+    )
   );
   const [fontSize, setFontSize] = useState<'sm' | 'md' | 'lg'>('md');
   const [showMobileGrid, setShowMobileGrid] = useState(false);
@@ -406,18 +421,21 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
   const handleFinishExamRef = useRef(handleFinishExam);
   handleFinishExamRef.current = handleFinishExam;
 
-  // Countdown Timer
+  // Countdown Timer (aligned to server clock so skewed device clocks never auto-finish early)
   useEffect(() => {
     if (status === 'SELESAI') return;
-    const timer = window.setInterval(() => {
-      const secs = Math.max(0, Math.floor((new Date(endsAt).getTime() - Date.now()) / 1000));
+    const syncRemaining = () => {
+      const serverAlignedNow = Date.now() + clockOffsetMsRef.current;
+      const secs = Math.max(0, Math.floor((new Date(endsAt).getTime() - serverAlignedNow) / 1000));
       setRemainingSeconds(secs);
-      if (secs === 0 && status === 'SEDANG_UJIAN') {
-        handleFinishExam();
+      if (secs === 0 && statusRef.current === 'SEDANG_UJIAN') {
+        handleFinishExamRef.current();
       }
-    }, 1000);
+    };
+    syncRemaining();
+    const timer = window.setInterval(syncRemaining, 1000);
     return () => window.clearInterval(timer);
-  }, [endsAt, handleFinishExam, status]);
+  }, [endsAt, status]);
 
   // WebSocket Real-time Connection (Proctor Commands + Heartbeat)
   useEffect(() => {
@@ -430,6 +448,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             action: string;
             sessionId?: string;
             endsAt?: string;
+            serverNow?: string;
             minutes?: number;
             reason?: string;
           };
@@ -444,6 +463,9 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           } else if (cmd.action === 'FORCE_FINISH') {
             handleFinishExamRef.current();
           } else if (cmd.action === 'ADD_TIME' && cmd.endsAt) {
+            if (cmd.serverNow && !Number.isNaN(Date.parse(cmd.serverNow))) {
+              clockOffsetMsRef.current = new Date(cmd.serverNow).getTime() - Date.now();
+            }
             setEndsAt(cmd.endsAt);
             setWarningToast(`Proktor menambahkan waktu pengerjaan +${cmd.minutes || 10} menit.`);
           } else if (cmd.action === 'RESET_LOGIN') {

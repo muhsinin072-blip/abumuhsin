@@ -1325,6 +1325,29 @@ class StoreManager {
     }
   }
 
+  removeCachedSessions(sessionIds: string[], nextVersion?: number | null): void {
+    const cached = this.cache;
+    if (!cached || sessionIds.length === 0) return;
+    if (this.pendingFlushes > 0) {
+      this.cache = null;
+      return;
+    }
+    const idSet = new Set(sessionIds);
+    cached.db.sessions = cached.db.sessions.filter((s) => !idSet.has(s.id));
+    for (const id of sessionIds) {
+      const key = docKey('sessions', id);
+      const prevEntry = cached.snapshot.get(key);
+      if (prevEntry) {
+        cached.sizeBytes = Math.max(0, cached.sizeBytes - prevEntry.json.length);
+        cached.snapshot.delete(key);
+      }
+    }
+    cached.loadedAt = Date.now();
+    if (typeof nextVersion === 'number' && Number.isFinite(nextVersion)) {
+      cached.version = nextVersion;
+    }
+  }
+
   syncCachedViolation(violation: ViolationLog, nextVersion?: number | null): void {
     const cached = this.cache;
     if (!cached) return;
@@ -1383,7 +1406,8 @@ export function calculateSessionScore(session: ExamSession, bank: QuestionBank |
     const w = q.weight > 0 ? q.weight : 1;
     pgTotalWeight += w;
     const ans = session.answers[q.id]?.answer?.trim().toUpperCase();
-    if (ans && ans === q.correctAnswer) {
+    const expected = (q.correctAnswer || '').trim().toUpperCase();
+    if (ans && expected && ans === expected) {
       pgCorrect += 1;
       pgEarnedWeight += w;
     }
