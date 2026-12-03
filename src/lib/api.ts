@@ -321,8 +321,8 @@ interface RealtimeListener {
   onStatusChange?: (connected: boolean) => void;
 }
 
-const POLL_INTERVAL_MS = 12000;
-const POLL_ERROR_BACKOFF_MS = 10000;
+const POLL_INTERVAL_MS = 30000;
+const POLL_ERROR_BACKOFF_MS = 15000;
 const realtimeListeners = new Set<RealtimeListener>();
 let realtimeCursor: number | null = null;
 let realtimeToken = '';
@@ -478,13 +478,16 @@ export interface StartExamResponse {
     status: ExamSession['status'];
     answers: ExamSession['answers'];
     currentQuestionIndex: number;
+    totalQuestions: number;
     startedAt: string;
     endsAt: string;
+    extraMinutes?: number;
     violationCount: number;
     lastViolationReason?: string;
   };
   exam: {
     id: string;
+    bankId: string;
     title: string;
     subject: string;
     durationMinutes: number;
@@ -492,7 +495,20 @@ export interface StartExamResponse {
     maxViolations: number;
     showScoreAfterFinish: boolean;
   };
+}
+
+export interface StudentQuestionsRangeResponse {
+  offset: number;
+  limit: number;
+  totalQuestions: number;
   questions: SanitizedQuestion[];
+}
+
+export interface StudentExamStatusResponse {
+  status: 'aktif' | 'selesai' | 'terblokir' | 'reset';
+  sessionStatus: ExamSession['status'] | null;
+  endsAt: string | null;
+  lastViolationReason: string | null;
 }
 
 export interface AdminDashboardResponse {

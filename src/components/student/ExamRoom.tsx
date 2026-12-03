@@ -10,11 +10,20 @@ import {
   Lock,
   Maximize2,
   ShieldAlert,
-  Volume2,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket, getAuthToken } from '../../lib/api';
-import type { StartExamResponse } from '../../lib/api';
-import type { AuthUser, BroadcastNotice, ExamSessionStatus, ViolationType } from '../../types/cbt';
+import { apiFetch } from '../../lib/api';
+import type {
+  StartExamResponse,
+  StudentExamStatusResponse,
+  StudentQuestionsRangeResponse,
+} from '../../lib/api';
+import type {
+  AuthUser,
+  ExamSession,
+  ExamSessionStatus,
+  SanitizedQuestion,
+  ViolationType,
+} from '../../types/cbt';
 import { LiveClockDate } from '../LiveClockDate';
 
 interface ExamRoomProps {
@@ -40,6 +49,70 @@ interface FinishResponse {
   } | null;
 }
 
+interface CachedQuestionsPayload {
+  sessionId: string;
+  totalQuestions: number;
+  byIndex: Record<number, SanitizedQuestion>;
+}
+
+interface CachedAnswersPayload {
+  sessionId: string;
+  answers: ExamSession['answers'];
+  unsyncedIds: string[];
+  currentIdx?: number;
+}
+
+const BATCH_SIZE = 10;
+
+function readQuestionsCache(storageKey: string, sessionId: string): CachedQuestionsPayload | null {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedQuestionsPayload;
+    if (!parsed || parsed.sessionId !== sessionId || typeof parsed.byIndex !== 'object') {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeQuestionsCache(storageKey: string, payload: CachedQuestionsPayload): void {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readAnswersCache(storageKey: string, sessionId: string): CachedAnswersPayload | null {
+  try {
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedAnswersPayload;
+    if (!parsed || parsed.sessionId !== sessionId || typeof parsed.answers !== 'object') {
+      return null;
+    }
+    return {
+      sessionId,
+      answers: parsed.answers || {},
+      unsyncedIds: Array.isArray(parsed.unsyncedIds) ? parsed.unsyncedIds : [],
+      currentIdx: typeof parsed.currentIdx === 'number' ? parsed.currentIdx : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeAnswersCache(storageKey: string, payload: CachedAnswersPayload): void {
+  try {
+    window.localStorage.setItem(storageKey, JSON.stringify(payload));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export const ExamRoom: React.FC<ExamRoomProps> = ({
   user,
   schoolName,
@@ -48,27 +121,82 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
   onExitToDashboard,
   onForceLogout,
 }) => {
-  const [questions] = useState(initialData.questions);
   const [exam] = useState(initialData.exam);
   const [sessionId] = useState(initialData.session.id);
+
+  // Strict per-specification localStorage keys
+  const questionCacheKey = `soal_${exam.bankId}`;
+  const answerCacheKey = `jawaban_${exam.id}`;
+
+  const [totalQuestions, setTotalQuestions] = useState<number>(() => {
+    const cachedQ = readQuestionsCache(questionCacheKey, initialData.session.id);
+    return Math.max(initialData.session.totalQuestions || 0, cachedQ?.totalQuestions || 0);
+  });
+
+  const [questionsByIdx, setQuestionsByIdx] = useState<Record<number, SanitizedQuestion>>(() => {
+    const cachedQ = readQuestionsCache(questionCacheKey, initialData.session.id);
+    return cachedQ?.byIndex || {};
+  });
+
+  const [loadingBatch, setLoadingBatch] = useState(false);
+  const [batchError, setBatchError] = useState('');
   const [status, setStatus] = useState<ExamSessionStatus>(initialData.session.status);
-  const [endsAt, setEndsAt] = useState<string>(initialData.session.endsAt);
-  const [answers, setAnswers] = useState(initialData.session.answers || {});
-  const [currentIdx, setCurrentIdx] = useState(initialData.session.currentQuestionIndex || 0);
+  const [endedByTeacher, setEndedByTeacher] = useState(false);
+
+  const initialDeadlineIso = useMemo(() => {
+    const startMs = Date.parse(initialData.session.startedAt);
+    const extraMin = Math.max(0, initialData.session.extraMinutes || 0);
+    if (Number.isFinite(startMs) && exam.durationMinutes > 0) {
+      return new Date(startMs + (exam.durationMinutes + extraMin) * 60_000).toISOString();
+    }
+    return initialData.session.endsAt;
+  }, [exam.durationMinutes, initialData.session.endsAt, initialData.session.extraMinutes, initialData.session.startedAt]);
+
+  const [endsAt, setEndsAt] = useState<string>(initialDeadlineIso);
+
+  const [answers, setAnswers] = useState<ExamSession['answers']>(() => {
+    const serverAnswers = initialData.session.answers || {};
+    if (initialData.session.status === 'SELESAI') {
+      return serverAnswers;
+    }
+    const cached = readAnswersCache(answerCacheKey, initialData.session.id);
+    if (!cached) return serverAnswers;
+    const merged: ExamSession['answers'] = { ...serverAnswers };
+    for (const [qId, rec] of Object.entries(cached.answers)) {
+      if (!rec) continue;
+      const srv = merged[qId];
+      if (!srv || !srv.updatedAt || (rec.updatedAt && rec.updatedAt >= srv.updatedAt)) {
+        merged[qId] = rec;
+      }
+    }
+    return merged;
+  });
+
+  const [currentIdx, setCurrentIdx] = useState<number>(() => {
+    if (initialData.session.status !== 'SELESAI') {
+      const cached = readAnswersCache(answerCacheKey, initialData.session.id);
+      if (typeof cached?.currentIdx === 'number' && cached.currentIdx >= 0) {
+        return cached.currentIdx;
+      }
+    }
+    return initialData.session.currentQuestionIndex || 0;
+  });
+
   const [violationCount, setViolationCount] = useState(initialData.session.violationCount || 0);
   const [blockReason, setBlockReason] = useState(initialData.session.lastViolationReason || '');
   const [warningToast, setWarningToast] = useState<string>('');
-  const [broadcastNotice, setBroadcastNotice] = useState<BroadcastNotice | null>(null);
+
   const clockOffsetMsRef = useRef<number>(
     initialData.serverNow && !Number.isNaN(Date.parse(initialData.serverNow))
       ? new Date(initialData.serverNow).getTime() - Date.now()
       : 0
   );
+
   const [remainingSeconds, setRemainingSeconds] = useState<number>(() =>
     Math.max(
       0,
       Math.floor(
-        (new Date(initialData.session.endsAt).getTime() -
+        (new Date(initialDeadlineIso).getTime() -
           (Date.now() +
             (initialData.serverNow && !Number.isNaN(Date.parse(initialData.serverNow))
               ? new Date(initialData.serverNow).getTime() - Date.now()
@@ -77,351 +205,370 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       )
     )
   );
+
   const [fontSize, setFontSize] = useState<'sm' | 'md' | 'lg'>('md');
   const [showMobileGrid, setShowMobileGrid] = useState(false);
   const [confirmFinishOpen, setConfirmFinishOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [finishSummary, setFinishSummary] = useState<FinishResponse | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
-  const [savingIndicator, setSavingIndicator] = useState<'idle' | 'saving' | 'saved' | 'retrying'>('idle');
+  const [savingIndicator, setSavingIndicator] = useState<'idle' | 'saving' | 'saved' | 'local'>(() => {
+    const cached = readAnswersCache(answerCacheKey, initialData.session.id);
+    return cached && cached.unsyncedIds.length > 0 ? 'local' : 'idle';
+  });
   const [isFullscreen, setIsFullscreen] = useState<boolean>(Boolean(document.fullscreenElement));
 
   const lastViolationStamp = useRef<number>(0);
-  const essayDebounceRef = useRef<number | null>(null);
-  const wsRef = useRef<ReturnType<typeof createCbtWebSocket> | null>(null);
   const currentIdxRef = useRef<number>(currentIdx);
+  const endsAtRef = useRef<string>(endsAt);
   const statusRef = useRef<ExamSessionStatus>(status);
   const answersRef = useRef(answers);
-  const lastServerActivityRef = useRef<number>(Date.now());
-  const lastSentQuestionIdxRef = useRef<number>(initialData.session.currentQuestionIndex || 0);
-  const pendingAnswersRef = useRef<
-    Map<
-      string,
-      {
-        questionId: string;
-        answer: string;
-        isDoubtful: boolean;
-        idx: number;
-        updatedAt: string;
-      }
-    >
-  >(new Map());
-  const flushLoopPromiseRef = useRef<Promise<void> | null>(null);
-  const retryTimerRef = useRef<number | null>(null);
+  const questionsByIdxRef = useRef(questionsByIdx);
+  const totalQuestionsRef = useRef(totalQuestions);
+  const unsyncedIdsRef = useRef<Set<string>>(
+    new Set(
+      (() => {
+        if (initialData.session.status === 'SELESAI') return [];
+        const cached = readAnswersCache(answerCacheKey, initialData.session.id);
+        if (!cached) return [];
+        const ids = new Set<string>(cached.unsyncedIds);
+        for (const [qId, rec] of Object.entries(cached.answers)) {
+          const srv = initialData.session.answers?.[qId];
+          if (!srv || !srv.updatedAt || (rec?.updatedAt && rec.updatedAt > srv.updatedAt)) {
+            ids.add(qId);
+          }
+        }
+        return Array.from(ids);
+      })()
+    )
+  );
+  const inFlightBatchesRef = useRef<Map<number, Promise<void>>>(new Map());
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
   const unmountedRef = useRef<boolean>(false);
 
   currentIdxRef.current = currentIdx;
+  endsAtRef.current = endsAt;
   statusRef.current = status;
   answersRef.current = answers;
+  questionsByIdxRef.current = questionsByIdx;
+  totalQuestionsRef.current = totalQuestions;
 
-  const draftStorageKey = `candycbt_draft_${sessionId}`;
-
-  const saveDraftToStorage = useCallback(() => {
+  const clearExamLocalStorage = useCallback(() => {
+    unsyncedIdsRef.current.clear();
     try {
-      const items = Array.from(pendingAnswersRef.current.values());
-      if (items.length === 0) {
-        window.localStorage.removeItem(draftStorageKey);
-      } else {
-        window.localStorage.setItem(draftStorageKey, JSON.stringify(items));
-      }
-    } catch {
-      // ignore storage errors in restricted iframes
-    }
-  }, [draftStorageKey]);
-
-  const clearDraftStorage = useCallback(() => {
-    pendingAnswersRef.current.clear();
-    try {
-      window.localStorage.removeItem(draftStorageKey);
+      window.localStorage.removeItem(answerCacheKey);
+      window.localStorage.removeItem(questionCacheKey);
     } catch {
       // ignore storage errors
     }
-  }, [draftStorageKey]);
+  }, [answerCacheKey, questionCacheKey]);
 
-  const flushPendingAnswers = useCallback(
-    async (maxFailures = Infinity): Promise<void> => {
-      if (flushLoopPromiseRef.current) {
-        return flushLoopPromiseRef.current;
-      }
-      if (pendingAnswersRef.current.size === 0) {
-        return;
-      }
-      if (retryTimerRef.current !== null) {
-        window.clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
-
-      const run = (async () => {
-        let consecutiveFailures = 0;
-        while (!unmountedRef.current && pendingAnswersRef.current.size > 0) {
-          if (statusRef.current !== 'SEDANG_UJIAN') {
-            break;
-          }
-          const batchItems = Array.from(pendingAnswersRef.current.values());
-          if (batchItems.length === 0) break;
-
-          const answersBatch: Record<
-            string,
-            { questionId: string; answer: string; isDoubtful: boolean; updatedAt: string }
-          > = {};
-          let latestIdx = currentIdxRef.current;
-          for (const item of batchItems) {
-            answersBatch[item.questionId] = {
-              questionId: item.questionId,
-              answer: item.answer,
-              isDoubtful: item.isDoubtful,
-              updatedAt: item.updatedAt,
-            };
-            latestIdx = item.idx;
-          }
-
-          setSavingIndicator('saving');
-          try {
-            await apiFetch(`/api/student/sessions/${sessionId}/answer`, {
-              method: 'POST',
-              body: JSON.stringify({
-                answers: answersBatch,
-                currentQuestionIndex: latestIdx,
-              }),
-            });
-            lastServerActivityRef.current = Date.now();
-            lastSentQuestionIdxRef.current = latestIdx;
-            consecutiveFailures = 0;
-
-            for (const item of batchItems) {
-              const latest = pendingAnswersRef.current.get(item.questionId);
-              if (latest && latest.updatedAt === item.updatedAt) {
-                pendingAnswersRef.current.delete(item.questionId);
-              }
-            }
-            saveDraftToStorage();
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : '';
-            if (/status ujian|sesi ujian tidak ditemukan|kedaluwarsa|id soal tidak valid/i.test(msg)) {
-              for (const item of batchItems) {
-                const latest = pendingAnswersRef.current.get(item.questionId);
-                if (latest && latest.updatedAt === item.updatedAt) {
-                  pendingAnswersRef.current.delete(item.questionId);
-                }
-              }
-              saveDraftToStorage();
-              continue;
-            }
-            consecutiveFailures += 1;
-            setSavingIndicator('retrying');
-            if (consecutiveFailures >= maxFailures) {
-              break;
-            }
-            const backoffMs = Math.min(6_000, 800 * Math.pow(2, consecutiveFailures - 1));
-            await new Promise<void>((resolve) => {
-              retryTimerRef.current = window.setTimeout(() => {
-                retryTimerRef.current = null;
-                resolve();
-              }, backoffMs);
-            });
-          }
-        }
-
-        if (!unmountedRef.current) {
-          if (pendingAnswersRef.current.size === 0) {
-            setSavingIndicator('saved');
-          } else {
-            setSavingIndicator('retrying');
-          }
-        }
-      })().finally(() => {
-        flushLoopPromiseRef.current = null;
+  const persistAnswersLocally = useCallback(
+    (nextAnswers: ExamSession['answers'], nextIdx = currentIdxRef.current) => {
+      writeAnswersCache(answerCacheKey, {
+        sessionId,
+        answers: nextAnswers,
+        unsyncedIds: Array.from(unsyncedIdsRef.current),
+        currentIdx: nextIdx,
       });
-
-      flushLoopPromiseRef.current = run;
-      return run;
     },
-    [saveDraftToStorage, sessionId]
+    [answerCacheKey, sessionId]
   );
 
-  // Recover any locally queued unsynced answers from accidental reload/disconnect
-  useEffect(() => {
-    unmountedRef.current = false;
-    if (initialData.session.status === 'SELESAI') {
-      clearDraftStorage();
-      return () => {
-        unmountedRef.current = true;
-      };
-    }
-    try {
-      const raw = window.localStorage.getItem(draftStorageKey);
-      if (raw) {
-        const parsed = JSON.parse(raw) as {
-          questionId: string;
-          answer: string;
-          isDoubtful: boolean;
-          idx: number;
-          updatedAt: string;
-        }[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const recovered: Record<string, { questionId: string; answer: string; isDoubtful: boolean; updatedAt: string }> = {};
-          for (const item of parsed) {
-            if (!item?.questionId) continue;
-            const serverTs = initialData.session.answers?.[item.questionId]?.updatedAt || '';
-            if (!serverTs || item.updatedAt > serverTs) {
-              pendingAnswersRef.current.set(item.questionId, item);
-              recovered[item.questionId] = {
-                questionId: item.questionId,
-                answer: item.answer,
-                isDoubtful: Boolean(item.isDoubtful),
-                updatedAt: item.updatedAt,
-              };
-            }
+  // Batch-load 10 questions at a time from localStorage (`soal_[paket_id]`) first, then backend `.range()`
+  const ensureBatchForIndex = useCallback(
+    async (targetIdx: number): Promise<void> => {
+      const batchStart = Math.floor(Math.max(0, targetIdx) / BATCH_SIZE) * BATCH_SIZE;
+      const total = totalQuestionsRef.current;
+      const expectedEnd = total > 0 ? Math.min(batchStart + BATCH_SIZE - 1, total - 1) : batchStart + BATCH_SIZE - 1;
+
+      const hasBatchInMemory = (map: Record<number, SanitizedQuestion>) => {
+        if (total > 0) {
+          for (let i = batchStart; i <= expectedEnd; i++) {
+            if (!map[i]) return false;
           }
-          if (Object.keys(recovered).length > 0) {
-            setAnswers((prev) => ({ ...prev, ...recovered }));
-            void flushPendingAnswers();
-          } else {
-            window.localStorage.removeItem(draftStorageKey);
+          return true;
+        }
+        return Boolean(map[batchStart]);
+      };
+
+      if (hasBatchInMemory(questionsByIdxRef.current)) {
+        setBatchError('');
+        return;
+      }
+
+      // Check localStorage (`soal_[paket_id]`) before touching the server
+      const cached = readQuestionsCache(questionCacheKey, sessionId);
+      if (cached && hasBatchInMemory(cached.byIndex)) {
+        setQuestionsByIdx((prev) => ({ ...cached.byIndex, ...prev }));
+        if (cached.totalQuestions > 0 && cached.totalQuestions !== totalQuestionsRef.current) {
+          setTotalQuestions(cached.totalQuestions);
+        }
+        setBatchError('');
+        return;
+      }
+
+      const existingPromise = inFlightBatchesRef.current.get(batchStart);
+      if (existingPromise) {
+        return existingPromise;
+      }
+
+      const fetchPromise = (async () => {
+        setLoadingBatch(true);
+        setBatchError('');
+        try {
+          const res = await apiFetch<StudentQuestionsRangeResponse>(
+            `/api/student/sessions/${sessionId}/questions?offset=${batchStart}&limit=${BATCH_SIZE}`
+          );
+          if (unmountedRef.current) return;
+
+          const nextTotal = res.totalQuestions || totalQuestionsRef.current;
+          if (nextTotal > 0) {
+            setTotalQuestions(nextTotal);
+          }
+
+          setQuestionsByIdx((prev) => {
+            const merged: Record<number, SanitizedQuestion> = { ...prev };
+            res.questions.forEach((q, i) => {
+              const idx = q.displayNumber ? q.displayNumber - 1 : batchStart + i;
+              merged[idx] = q;
+            });
+            writeQuestionsCache(questionCacheKey, {
+              sessionId,
+              totalQuestions: nextTotal,
+              byIndex: merged,
+            });
+            return merged;
+          });
+        } catch (err) {
+          if (!unmountedRef.current) {
+            setBatchError(
+              err instanceof Error ? err.message : 'Gagal memuat batch soal dari server. Coba muat ulang.'
+            );
+          }
+        } finally {
+          inFlightBatchesRef.current.delete(batchStart);
+          if (!unmountedRef.current && inFlightBatchesRef.current.size === 0) {
+            setLoadingBatch(false);
           }
         }
+      })();
+
+      inFlightBatchesRef.current.set(batchStart, fetchPromise);
+      return fetchPromise;
+    },
+    [questionCacheKey, sessionId]
+  );
+
+  // Sync currently unsynced answers in 1x POST (triggered only when moving to next/another 10-question batch)
+  const syncUnsyncedBatch = useCallback(
+    async (nextQuestionIndex?: number): Promise<void> => {
+      if (statusRef.current !== 'SEDANG_UJIAN') return;
+      if (unsyncedIdsRef.current.size === 0) return;
+
+      if (syncInFlightRef.current) {
+        await syncInFlightRef.current;
       }
-    } catch {
-      // ignore malformed draft
-    }
-    const handlePageHide = () => {
-      if (pendingAnswersRef.current.size === 0 || statusRef.current !== 'SEDANG_UJIAN') return;
-      saveDraftToStorage();
-      const token = getAuthToken();
-      if (!token) return;
+      if (unsyncedIdsRef.current.size === 0 || statusRef.current !== 'SEDANG_UJIAN') return;
+
+      const snapshotEntries: {
+        questionId: string;
+        answer: string;
+        isDoubtful: boolean;
+        updatedAt: string;
+      }[] = [];
+
+      for (const qId of unsyncedIdsRef.current) {
+        const rec = answersRef.current[qId];
+        if (!rec) continue;
+        snapshotEntries.push({
+          questionId: qId,
+          answer: typeof rec.answer === 'string' ? rec.answer : '',
+          isDoubtful: Boolean(rec.isDoubtful),
+          updatedAt: rec.updatedAt || new Date().toISOString(),
+        });
+      }
+
+      if (snapshotEntries.length === 0) {
+        unsyncedIdsRef.current.clear();
+        persistAnswersLocally(answersRef.current);
+        return;
+      }
+
       const answersBatch: Record<
         string,
         { questionId: string; answer: string; isDoubtful: boolean; updatedAt: string }
       > = {};
-      for (const item of pendingAnswersRef.current.values()) {
-        answersBatch[item.questionId] = {
-          questionId: item.questionId,
-          answer: item.answer,
-          isDoubtful: item.isDoubtful,
-          updatedAt: item.updatedAt,
-        };
+      for (const item of snapshotEntries) {
+        answersBatch[item.questionId] = item;
       }
-      fetch(`/api/student/sessions/${sessionId}/answer`, {
-        method: 'POST',
-        keepalive: true,
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          answers: answersBatch,
-          currentQuestionIndex: currentIdxRef.current,
-        }),
-      }).catch(() => undefined);
-    };
 
-    window.addEventListener('pagehide', handlePageHide);
+      const run = (async () => {
+        setSavingIndicator('saving');
+        try {
+          await apiFetch(`/api/student/sessions/${sessionId}/answer`, {
+            method: 'POST',
+            body: JSON.stringify({
+              answers: answersBatch,
+              currentQuestionIndex: nextQuestionIndex ?? currentIdxRef.current,
+            }),
+          });
+          for (const item of snapshotEntries) {
+            const latest = answersRef.current[item.questionId];
+            if (!latest || latest.updatedAt === item.updatedAt) {
+              unsyncedIdsRef.current.delete(item.questionId);
+            }
+          }
+          persistAnswersLocally(answersRef.current, nextQuestionIndex ?? currentIdxRef.current);
+          if (!unmountedRef.current) {
+            setSavingIndicator(unsyncedIdsRef.current.size === 0 ? 'saved' : 'local');
+          }
+        } catch {
+          // Keep unsyncedIds intact in localStorage so nothing is ever lost; retried on next batch or Finish
+          if (!unmountedRef.current) {
+            setSavingIndicator('local');
+          }
+        }
+      })().finally(() => {
+        syncInFlightRef.current = null;
+      });
+
+      syncInFlightRef.current = run;
+      return run;
+    },
+    [persistAnswersLocally, sessionId]
+  );
+
+  // Initial mount setup: sync merged answers into localStorage & ensure initial 10-question batch
+  useEffect(() => {
+    unmountedRef.current = false;
+    if (initialData.session.status === 'SELESAI') {
+      clearExamLocalStorage();
+      return () => {
+        unmountedRef.current = true;
+      };
+    }
+
+    persistAnswersLocally(answersRef.current, currentIdxRef.current);
+    void ensureBatchForIndex(currentIdxRef.current);
 
     return () => {
-      window.removeEventListener('pagehide', handlePageHide);
       unmountedRef.current = true;
-      if (retryTimerRef.current !== null) {
-        window.clearTimeout(retryTimerRef.current);
-        retryTimerRef.current = null;
-      }
     };
-  }, [clearDraftStorage, draftStorageKey, flushPendingAnswers, initialData.session.answers, initialData.session.status, saveDraftToStorage, sessionId]);
+  }, [clearExamLocalStorage, ensureBatchForIndex, initialData.session.status, persistAnswersLocally]);
 
-  const currentQuestion = questions[currentIdx];
+  const navigateToQuestion = useCallback(
+    (nextIdx: number) => {
+      const maxIdx = Math.max(0, totalQuestionsRef.current - 1);
+      const clampedIdx = Math.max(0, Math.min(maxIdx, nextIdx));
+      const prevBatch = Math.floor(currentIdxRef.current / BATCH_SIZE);
+      const nextBatch = Math.floor(clampedIdx / BATCH_SIZE);
+
+      setCurrentIdx(clampedIdx);
+      persistAnswersLocally(answersRef.current, clampedIdx);
+
+      // Requirement 2a: Only send answers to backend when moving to another 10-question batch (1x batch insert)
+      if (nextBatch !== prevBatch && unsyncedIdsRef.current.size > 0) {
+        void syncUnsyncedBatch(clampedIdx);
+      }
+
+      // Requirement 1: Load 10 questions for target batch (uses localStorage `soal_[paket_id]` if already cached)
+      void ensureBatchForIndex(clampedIdx);
+    },
+    [ensureBatchForIndex, persistAnswersLocally, syncUnsyncedBatch]
+  );
+
+  const currentQuestion = questionsByIdx[currentIdx];
   const currentAnswer = currentQuestion ? answers[currentQuestion.id]?.answer || '' : '';
   const currentDoubtful = currentQuestion ? Boolean(answers[currentQuestion.id]?.isDoubtful) : false;
 
   const answeredCount = useMemo(
     () =>
-      questions.filter((q) => {
-        const val = answers[q.id]?.answer;
+      Object.values(answers).filter((rec) => {
+        const val = rec?.answer;
         return typeof val === 'string' && val.trim().length > 0;
       }).length,
-    [questions, answers]
+    [answers]
   );
 
   const doubtfulCount = useMemo(
-    () => questions.filter((q) => Boolean(answers[q.id]?.isDoubtful)).length,
-    [questions, answers]
+    () => Object.values(answers).filter((rec) => Boolean(rec?.isDoubtful)).length,
+    [answers]
   );
 
-  const handleFinishExam = useCallback(async () => {
-    if (submitting || statusRef.current === 'SELESAI') return;
-    setSubmitting(true);
-    try {
-      const mergedSnapshot: Record<
-        string,
-        { questionId: string; answer: string; isDoubtful: boolean; updatedAt: string }
-      > = {};
-
-      for (const [qId, rec] of Object.entries(answersRef.current)) {
-        if (!rec) continue;
-        mergedSnapshot[qId] = {
-          questionId: qId,
-          answer: typeof rec.answer === 'string' ? rec.answer : '',
-          isDoubtful: Boolean(rec.isDoubtful),
-          updatedAt: rec.updatedAt || new Date().toISOString(),
-        };
-      }
-
-      if (essayDebounceRef.current) {
-        window.clearTimeout(essayDebounceRef.current);
-        essayDebounceRef.current = null;
-        const activeQ = questions[currentIdxRef.current];
-        if (activeQ && activeQ.type === 'ESAI') {
-          const rec = answersRef.current[activeQ.id];
-          if (rec) {
-            const ts = rec.updatedAt || new Date().toISOString();
-            pendingAnswersRef.current.set(activeQ.id, {
-              questionId: activeQ.id,
-              answer: rec.answer || '',
-              isDoubtful: Boolean(rec.isDoubtful),
-              idx: currentIdxRef.current,
-              updatedAt: ts,
-            });
-            saveDraftToStorage();
+  // Requirement 2b: On Finish, send ALL remaining local answers in 1x request
+  const handleFinishExam = useCallback(
+    async (triggeredByTeacher = false) => {
+      if (submitting || statusRef.current === 'SELESAI') return;
+      setSubmitting(true);
+      try {
+        const latestLocal = readAnswersCache(answerCacheKey, sessionId);
+        const mergedSource: ExamSession['answers'] = { ...answersRef.current };
+        if (latestLocal?.answers) {
+          for (const [qId, rec] of Object.entries(latestLocal.answers)) {
+            if (!rec) continue;
+            const cur = mergedSource[qId];
+            if (!cur || !cur.updatedAt || (rec.updatedAt && rec.updatedAt >= cur.updatedAt)) {
+              mergedSource[qId] = rec;
+            }
           }
         }
-      }
 
-      for (const item of pendingAnswersRef.current.values()) {
-        const prev = mergedSnapshot[item.questionId];
-        if (!prev || !prev.updatedAt || item.updatedAt >= prev.updatedAt) {
-          mergedSnapshot[item.questionId] = {
-            questionId: item.questionId,
-            answer: item.answer,
-            isDoubtful: item.isDoubtful,
-            updatedAt: item.updatedAt,
+        const mergedSnapshot: Record<
+          string,
+          { questionId: string; answer: string; isDoubtful: boolean; updatedAt: string }
+        > = {};
+
+        for (const [qId, rec] of Object.entries(mergedSource)) {
+          if (!rec) continue;
+          mergedSnapshot[qId] = {
+            questionId: qId,
+            answer: typeof rec.answer === 'string' ? rec.answer : '',
+            isDoubtful: Boolean(rec.isDoubtful),
+            updatedAt: rec.updatedAt || new Date().toISOString(),
           };
         }
-      }
 
-      if (pendingAnswersRef.current.size > 0) {
-        await flushPendingAnswers(1);
-      }
+        const res = await apiFetch<FinishResponse>(`/api/student/sessions/${sessionId}/finish`, {
+          method: 'POST',
+          body: JSON.stringify({ answers: mergedSnapshot }),
+        });
 
-      const res = await apiFetch<FinishResponse>(`/api/student/sessions/${sessionId}/finish`, {
-        method: 'POST',
-        body: JSON.stringify({ answers: mergedSnapshot }),
-      });
-      clearDraftStorage();
-      setStatus('SELESAI');
-      setFinishSummary(res);
-      setConfirmFinishOpen(false);
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(() => undefined);
+        clearExamLocalStorage();
+        setStatus('SELESAI');
+        setFinishSummary(res);
+        setConfirmFinishOpen(false);
+        if (document.fullscreenElement) {
+          document.exitFullscreen().catch(() => undefined);
+        }
+      } catch (err) {
+        if (triggeredByTeacher) {
+          // Even if deadline check or prior proctor finish triggers 403/409, ensure teacher-ended screen stays locked cleanly
+          clearExamLocalStorage();
+          setStatus('SELESAI');
+          setFinishSummary({
+            status: 'SELESAI',
+            finishedAt: new Date().toISOString(),
+            showScoreAfterFinish: false,
+            result: null,
+          });
+          setConfirmFinishOpen(false);
+          if (document.fullscreenElement) {
+            document.exitFullscreen().catch(() => undefined);
+          }
+        } else {
+          setWarningToast(err instanceof Error ? err.message : 'Gagal menyelesaikan ujian.');
+        }
+      } finally {
+        setSubmitting(false);
       }
-    } catch (err) {
-      setWarningToast(err instanceof Error ? err.message : 'Gagal menyelesaikan ujian.');
-    } finally {
-      setSubmitting(false);
-    }
-  }, [clearDraftStorage, flushPendingAnswers, questions, saveDraftToStorage, sessionId, submitting]);
+    },
+    [answerCacheKey, clearExamLocalStorage, sessionId, submitting]
+  );
 
   const handleFinishExamRef = useRef(handleFinishExam);
   handleFinishExamRef.current = handleFinishExam;
 
-  // Countdown Timer (aligned to server clock so skewed device clocks never auto-finish early)
+  // Requirement 3: Pure client-side countdown timer using startedAt + durationMinutes fetched 1x at start
   useEffect(() => {
     if (status === 'SELESAI') return;
     const syncRemaining = () => {
@@ -429,7 +576,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
       const secs = Math.max(0, Math.floor((new Date(endsAt).getTime() - serverAlignedNow) / 1000));
       setRemainingSeconds(secs);
       if (secs === 0 && statusRef.current === 'SEDANG_UJIAN') {
-        handleFinishExamRef.current();
+        void handleFinishExamRef.current(false);
       }
     };
     syncRemaining();
@@ -437,70 +584,61 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     return () => window.clearInterval(timer);
   }, [endsAt, status]);
 
-  // WebSocket Real-time Connection (Proctor Commands + Heartbeat)
+  // Requirement 3 & 4: ZERO Realtime/WebSocket & ZERO 1-5s intervals on student page.
+  // Only 1 lean poll every 60 seconds checking exam/session status (`status` field).
   useEffect(() => {
-    const client = createCbtWebSocket(
-      (event, payload) => {
-        if (event === 'admin:broadcast') {
-          setBroadcastNotice(payload as BroadcastNotice);
-        } else if (event === 'admin:command') {
-          const cmd = payload as {
-            action: string;
-            sessionId?: string;
-            endsAt?: string;
-            serverNow?: string;
-            minutes?: number;
-            reason?: string;
-          };
-          if (cmd.action === 'UNLOCK') {
+    if (status === 'SELESAI') return;
+
+    const checkExamStatus = async () => {
+      if (unmountedRef.current || statusRef.current === 'SELESAI') return;
+      try {
+        const res = await apiFetch<StudentExamStatusResponse>(
+          `/api/student/exams/${exam.id}/status?sessionId=${encodeURIComponent(sessionId)}`
+        );
+        if (unmountedRef.current) return;
+
+        if (res.status === 'reset') {
+          clearExamLocalStorage();
+          onForceLogout();
+          return;
+        }
+
+        if (res.status === 'selesai') {
+          setEndedByTeacher(true);
+          await handleFinishExamRef.current(true);
+          return;
+        }
+
+        if (res.status === 'terblokir') {
+          setStatus('TERBLOKIR');
+          setBlockReason(res.lastViolationReason || 'Diblokir oleh Proktor.');
+          return;
+        }
+
+        if (res.status === 'aktif') {
+          if (statusRef.current === 'TERBLOKIR') {
             setStatus('SEDANG_UJIAN');
             setViolationCount(0);
             setBlockReason('');
             setWarningToast('Akses ujian Anda telah dibuka kembali oleh Proktor. Lanjutkan dengan tertib.');
-          } else if (cmd.action === 'LOCK') {
-            setStatus('TERBLOKIR');
-            setBlockReason(cmd.reason || 'Diblokir oleh Proktor.');
-          } else if (cmd.action === 'FORCE_FINISH') {
-            handleFinishExamRef.current();
-          } else if (cmd.action === 'ADD_TIME' && cmd.endsAt) {
-            if (cmd.serverNow && !Number.isNaN(Date.parse(cmd.serverNow))) {
-              clockOffsetMsRef.current = new Date(cmd.serverNow).getTime() - Date.now();
-            }
-            setEndsAt(cmd.endsAt);
-            setWarningToast(`Proktor menambahkan waktu pengerjaan +${cmd.minutes || 10} menit.`);
-          } else if (cmd.action === 'RESET_LOGIN') {
-            onForceLogout();
+          }
+          if (res.endsAt && res.endsAt !== endsAtRef.current) {
+            setEndsAt(res.endsAt);
           }
         }
-      },
-      (connected) => setWsConnected(connected)
-    );
-    wsRef.current = client;
-
-    const heartbeatJitterMs = Math.floor(Math.random() * 5_000);
-    const heartbeat = window.setInterval(() => {
-      if (statusRef.current === 'SEDANG_UJIAN' || statusRef.current === 'TERBLOKIR') {
-        const idleMs = Date.now() - lastServerActivityRef.current;
-        const questionChanged = lastSentQuestionIdxRef.current !== currentIdxRef.current;
-        if (idleMs >= 35_000 || questionChanged) {
-          lastServerActivityRef.current = Date.now();
-          lastSentQuestionIdxRef.current = currentIdxRef.current;
-          client.send('student:heartbeat', {
-            sessionId,
-            currentQuestionIndex: currentIdxRef.current,
-          });
-        }
+      } catch {
+        // Silent fallback during transient network blip; retried in next 60s cycle
       }
-    }, 40_000 + heartbeatJitterMs);
+    };
+
+    const statusPollTimer = window.setInterval(() => {
+      void checkExamStatus();
+    }, 60_000);
 
     return () => {
-      window.clearInterval(heartbeat);
-      if (essayDebounceRef.current) {
-        window.clearTimeout(essayDebounceRef.current);
-      }
-      client.close();
+      window.clearInterval(statusPollTimer);
     };
-  }, [onForceLogout, sessionId]);
+  }, [clearExamLocalStorage, exam.id, onForceLogout, sessionId, status]);
 
   // Report Anti-Cheat Violation
   const reportViolation = useCallback(
@@ -602,76 +740,38 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
     };
   }, [exam.antiCheatEnabled, reportViolation, status]);
 
-  const persistAnswer = (
-    questionId: string,
-    answer: string,
-    isDoubtful: boolean,
-    idx: number,
-    updatedAt: string
-  ) => {
-    pendingAnswersRef.current.set(questionId, {
+  // Requirement 2: Save every click/change ONLY to localStorage `jawaban_[ujian_id]` (0 Supabase/API calls per click)
+  const saveAnswerLocalOnly = (questionId: string, answer: string, isDoubtful: boolean) => {
+    const updatedAt = new Date().toISOString();
+    const nextRecord = {
       questionId,
       answer,
       isDoubtful,
-      idx,
       updatedAt,
+    };
+    unsyncedIdsRef.current.add(questionId);
+    setAnswers((prev) => {
+      const next = { ...prev, [questionId]: nextRecord };
+      answersRef.current = next;
+      persistAnswersLocally(next, currentIdxRef.current);
+      return next;
     });
-    saveDraftToStorage();
-    void flushPendingAnswers();
+    setSavingIndicator('local');
   };
 
   const handleSelectOption = (originalKey: string) => {
     if (!currentQuestion || status !== 'SEDANG_UJIAN') return;
-    const updatedAt = new Date().toISOString();
-    const nextRecord = {
-      questionId: currentQuestion.id,
-      answer: originalKey,
-      isDoubtful: currentDoubtful,
-      updatedAt,
-    };
-    setAnswers((prev) => ({ ...prev, [currentQuestion.id]: nextRecord }));
-    persistAnswer(currentQuestion.id, originalKey, currentDoubtful, currentIdx, updatedAt);
+    saveAnswerLocalOnly(currentQuestion.id, originalKey, currentDoubtful);
   };
 
   const handleToggleDoubtful = () => {
     if (!currentQuestion || status !== 'SEDANG_UJIAN') return;
-    const nextDoubt = !currentDoubtful;
-    const updatedAt = new Date().toISOString();
-    const nextRecord = {
-      questionId: currentQuestion.id,
-      answer: currentAnswer,
-      isDoubtful: nextDoubt,
-      updatedAt,
-    };
-    setAnswers((prev) => ({ ...prev, [currentQuestion.id]: nextRecord }));
-    persistAnswer(currentQuestion.id, currentAnswer, nextDoubt, currentIdx, updatedAt);
+    saveAnswerLocalOnly(currentQuestion.id, currentAnswer, !currentDoubtful);
   };
 
   const handleEssayChange = (text: string) => {
     if (!currentQuestion || status !== 'SEDANG_UJIAN') return;
-    const updatedAt = new Date().toISOString();
-    const nextRecord = {
-      questionId: currentQuestion.id,
-      answer: text,
-      isDoubtful: currentDoubtful,
-      updatedAt,
-    };
-    setAnswers((prev) => ({ ...prev, [currentQuestion.id]: nextRecord }));
-    pendingAnswersRef.current.set(currentQuestion.id, {
-      questionId: currentQuestion.id,
-      answer: text,
-      isDoubtful: currentDoubtful,
-      idx: currentIdx,
-      updatedAt,
-    });
-    saveDraftToStorage();
-    if (essayDebounceRef.current) {
-      window.clearTimeout(essayDebounceRef.current);
-    }
-    essayDebounceRef.current = window.setTimeout(() => {
-      essayDebounceRef.current = null;
-      void flushPendingAnswers();
-    }, 500);
+    saveAnswerLocalOnly(currentQuestion.id, text, currentDoubtful);
   };
 
   const formatTimer = (secs: number) => {
@@ -692,10 +792,18 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           <div className="w-14 h-14 rounded-full bg-emerald-50 text-emerald-700 mx-auto flex items-center justify-center">
             <CheckCircle2 className="w-8 h-8" />
           </div>
-          <h1 className="mt-4 text-2xl font-bold text-slate-900">Ujian Telah Diselesaikan</h1>
+          <h1 className="mt-4 text-2xl font-bold text-slate-900">
+            {endedByTeacher ? 'Ujian diakhiri oleh guru' : 'Ujian Telah Diselesaikan'}
+          </h1>
           <p className="mt-1 text-sm text-slate-500">
             {exam.title} · {user.name} ({user.identifier})
           </p>
+
+          {endedByTeacher && (
+            <div className="mt-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">
+              Ujian diakhiri oleh guru. Layar ujian telah dikunci dan seluruh jawaban Anda otomatis dikumpulkan ke server.
+            </div>
+          )}
 
           {finishSummary.showScoreAfterFinish && finishSummary.result ? (
             <div className="mt-6 bg-slate-50 border border-slate-200 rounded-lg p-5">
@@ -825,26 +933,6 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
         </div>
       </header>
 
-      {/* Live Proctor Broadcast Banner */}
-      {broadcastNotice && (
-        <div className="bg-amber-50 border-b border-amber-200 px-6 py-2.5">
-          <div className="max-w-7xl mx-auto flex items-center justify-between gap-4 text-sm text-amber-900">
-            <div className="flex items-center gap-2">
-              <Volume2 className="w-4 h-4 text-amber-700 shrink-0" />
-              <span className="font-semibold">Pengumuman Proktor:</span>
-              <span>{broadcastNotice.message}</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setBroadcastNotice(null)}
-              className="text-xs font-semibold text-amber-800 hover:underline whitespace-nowrap shrink-0"
-            >
-              Tutup
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Warning Toast */}
       {warningToast && (
         <div className="bg-red-50 border-b border-red-200 px-6 py-2.5">
@@ -871,24 +959,22 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           <div className="px-6 py-4 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-3">
               <span className="px-3 py-1 rounded-md bg-teal-700 text-white font-mono text-sm font-bold tabular-nums">
-                SOAL NO. {currentQuestion?.displayNumber}
+                SOAL NO. {currentQuestion?.displayNumber ?? currentIdx + 1}
               </span>
               <span className="text-xs font-medium text-slate-500">
-                {currentQuestion?.type === 'ESAI' ? 'Soal Esai / Uraian' : 'Pilihan Ganda'} · Bobot {currentQuestion?.weight}
+                {currentQuestion?.type === 'ESAI' ? 'Soal Esai / Uraian' : 'Pilihan Ganda'}
               </span>
             </div>
 
             <div className="flex items-center gap-3">
               <span className="text-xs text-slate-500">
                 {savingIndicator === 'saving'
-                  ? 'Menyimpan...'
-                  : savingIndicator === 'retrying'
-                    ? 'Menyimpan ulang...'
-                    : savingIndicator === 'saved'
-                      ? 'Tersimpan'
-                      : wsConnected
-                        ? 'Terhubung Server'
-                        : 'Mode Offline Cache'}
+                  ? 'Mengirim batch...'
+                  : savingIndicator === 'saved'
+                    ? 'Tersimpan di Server'
+                    : savingIndicator === 'local'
+                      ? 'Tersimpan di Perangkat'
+                      : 'Cache Lokal Siap'}
               </span>
               <div className="flex items-center border border-slate-300 rounded-md overflow-hidden bg-white">
                 {(['sm', 'md', 'lg'] as const).map((sz) => (
@@ -907,7 +993,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             </div>
           </div>
 
-          {currentQuestion && (
+          {currentQuestion ? (
             <div className="p-6 sm:p-8 space-y-6">
               <div
                 className={`text-slate-900 leading-relaxed whitespace-pre-line ${
@@ -968,6 +1054,30 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
                 </div>
               )}
             </div>
+          ) : batchError ? (
+            <div className="p-8 text-center space-y-3">
+              <p className="text-sm text-red-700 font-medium">{batchError}</p>
+              <button
+                type="button"
+                onClick={() => void ensureBatchForIndex(currentIdx)}
+                className="px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold"
+              >
+                Muat Ulang Soal
+              </button>
+            </div>
+          ) : (
+            <div className="p-8 space-y-4">
+              <div className="h-5 bg-slate-100 rounded animate-pulse w-3/4" />
+              <div className="h-5 bg-slate-100 rounded animate-pulse w-1/2" />
+              <div className="space-y-2.5 pt-2">
+                {[1, 2, 3, 4].map((n) => (
+                  <div key={n} className="h-12 bg-slate-50 border border-slate-100 rounded-lg animate-pulse" />
+                ))}
+              </div>
+              {loadingBatch && (
+                <p className="text-xs text-slate-400">Memuat 10 butir soal untuk paket ini...</p>
+              )}
+            </div>
           )}
 
           {/* Bottom Navigation Bar */}
@@ -975,7 +1085,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             <button
               type="button"
               disabled={currentIdx === 0}
-              onClick={() => setCurrentIdx((i) => Math.max(0, i - 1))}
+              onClick={() => navigateToQuestion(currentIdx - 1)}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 text-sm font-semibold text-slate-700 whitespace-nowrap"
             >
               <ChevronLeft className="w-4 h-4" />
@@ -985,7 +1095,8 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             <button
               type="button"
               onClick={handleToggleDoubtful}
-              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border text-sm font-semibold whitespace-nowrap transition-colors ${
+              disabled={!currentQuestion}
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border text-sm font-semibold whitespace-nowrap transition-colors disabled:opacity-40 ${
                 currentDoubtful
                   ? 'bg-amber-500 border-amber-600 text-white'
                   : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
@@ -995,10 +1106,10 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               {currentDoubtful ? 'Ragu-Ragu (Aktif)' : 'Ragu-Ragu'}
             </button>
 
-            {currentIdx < questions.length - 1 ? (
+            {currentIdx < Math.max(0, totalQuestions - 1) ? (
               <button
                 type="button"
-                onClick={() => setCurrentIdx((i) => Math.min(questions.length - 1, i + 1))}
+                onClick={() => navigateToQuestion(currentIdx + 1)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold whitespace-nowrap"
               >
                 Soal Berikutnya
@@ -1026,13 +1137,14 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
           <div className="flex items-center justify-between border-b border-slate-200 pb-3">
             <h2 className="text-sm font-bold text-slate-900">Daftar Nomor Soal</h2>
             <span className="text-xs font-mono tabular-nums text-slate-500">
-              {answeredCount}/{questions.length} Terjawab
+              {answeredCount}/{totalQuestions} Terjawab
             </span>
           </div>
 
           <div className="grid grid-cols-5 gap-2.5">
-            {questions.map((q, idx) => {
-              const rec = answers[q.id];
+            {Array.from({ length: totalQuestions }, (_, idx) => {
+              const q = questionsByIdx[idx];
+              const rec = q ? answers[q.id] : undefined;
               const isAnswered = typeof rec?.answer === 'string' && rec.answer.trim().length > 0;
               const isDoubt = Boolean(rec?.isDoubtful);
               const isCurrent = idx === currentIdx;
@@ -1046,17 +1158,17 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
 
               return (
                 <button
-                  key={q.id}
+                  key={q?.id || `slot-${idx}`}
                   type="button"
                   onClick={() => {
-                    setCurrentIdx(idx);
+                    navigateToQuestion(idx);
                     setShowMobileGrid(false);
                   }}
                   className={`h-10 rounded-lg border font-mono text-sm font-bold tabular-nums transition-transform ${btnStyle} ${
                     isCurrent ? 'ring-2 ring-slate-900 ring-offset-1' : ''
                   }`}
                 >
-                  {q.displayNumber}
+                  {q?.displayNumber ?? idx + 1}
                 </button>
               );
             })}
@@ -1073,7 +1185,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             </div>
             <div className="flex items-center gap-2">
               <span className="w-4 h-4 rounded border border-slate-300 bg-white inline-block shrink-0" />
-              <span>Belum Dijawab ({questions.length - answeredCount})</span>
+              <span>Belum Dijawab ({Math.max(0, totalQuestions - answeredCount)})</span>
             </div>
             <div className="flex items-center gap-2">
               <span className="w-4 h-4 rounded border-2 border-slate-900 inline-block shrink-0" />
@@ -1106,7 +1218,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               {blockReason || 'Keluar dari area ujian yang diizinkan'}
             </p>
             <p className="mt-4 text-xs text-slate-500">
-              Jawaban Anda sebelumnya tetap tersimpan aman. Silakan melapor kepada Proktor/Pengawas ruang untuk membuka kembali akses ujian Anda secara real-time.
+              Jawaban Anda sebelumnya tetap tersimpan aman. Silakan melapor kepada Proktor/Pengawas ruang untuk membuka kembali akses ujian Anda.
             </p>
             <button
               type="button"
@@ -1126,7 +1238,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
             <h3 className="text-lg font-bold text-slate-900">Konfirmasi Selesai Ujian</h3>
             <p className="text-sm text-slate-600">
               Anda telah menjawab <strong className="font-mono">{answeredCount}</strong> dari{' '}
-              <strong className="font-mono">{questions.length}</strong> soal.
+              <strong className="font-mono">{totalQuestions}</strong> soal.
               {doubtfulCount > 0 && (
                 <span className="block mt-1 text-amber-700 font-medium">
                   Masih terdapat {doubtfulCount} soal yang ditandai Ragu-Ragu.
@@ -1147,7 +1259,7 @@ export const ExamRoom: React.FC<ExamRoomProps> = ({
               <button
                 type="button"
                 disabled={submitting}
-                onClick={handleFinishExam}
+                onClick={() => void handleFinishExam(false)}
                 className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold"
               >
                 {submitting ? 'Mengirim...' : 'Ya, Selesai & Kumpulkan'}

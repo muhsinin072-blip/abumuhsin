@@ -1447,15 +1447,49 @@ export async function dbPgGetStudentExamsContext(studentId: string): Promise<{
         `SELECT
            EXISTS(SELECT 1 FROM cbt_docs WHERE collection = 'settings' AND id = 'main') AS has_settings,
            COALESCE((SELECT (data->>'maintenanceMode')::boolean FROM cbt_docs WHERE collection = 'settings' AND id = 'main' LIMIT 1), false) AS maintenance_mode,
-           (SELECT data FROM cbt_docs WHERE collection = 'students' AND id = $1 LIMIT 1) AS student_data,
-           (SELECT COALESCE(jsonb_agg(data ORDER BY pos, id), '[]'::jsonb) FROM cbt_docs WHERE collection = 'exams') AS exams,
+           (SELECT jsonb_build_object(
+              'id', data->>'id',
+              'nis', COALESCE(data->>'nis', ''),
+              'name', COALESCE(data->>'name', ''),
+              'className', COALESCE(data->>'className', ''),
+              'room', COALESCE(data->>'room', ''),
+              'sessionGroup', COALESCE(data->>'sessionGroup', '')
+            ) FROM cbt_docs WHERE collection = 'students' AND id = $1 LIMIT 1) AS student_data,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+              'id', data->>'id',
+              'title', COALESCE(data->>'title', ''),
+              'bankId', COALESCE(data->>'bankId', ''),
+              'subject', COALESCE(data->>'subject', ''),
+              'targetClasses', COALESCE(data->'targetClasses', '[]'::jsonb),
+              'durationMinutes', COALESCE((data->>'durationMinutes')::int, 60),
+              'isActive', COALESCE((data->>'isActive')::boolean, false),
+              'randomizeQuestions', COALESCE((data->>'randomizeQuestions')::boolean, true),
+              'randomizeOptions', COALESCE((data->>'randomizeOptions')::boolean, true),
+              'showScoreAfterFinish', COALESCE((data->>'showScoreAfterFinish')::boolean, true),
+              'antiCheatEnabled', COALESCE((data->>'antiCheatEnabled')::boolean, true),
+              'maxViolations', COALESCE((data->>'maxViolations')::int, 3),
+              'startDate', COALESCE(data->>'startDate', ''),
+              'endDate', COALESCE(data->>'endDate', '')
+            ) ORDER BY pos, id), '[]'::jsonb) FROM cbt_docs WHERE collection = 'exams') AS exams,
            (SELECT COALESCE(jsonb_agg(jsonb_build_object(
              'id', data->>'id',
              'code', COALESCE(data->>'code', '-'),
              'kkm', CASE WHEN (data->>'kkm') ~ '^[0-9]+(\\.[0-9]+)?$' THEN (data->>'kkm')::numeric ELSE 75 END,
              'questionCount', jsonb_array_length(COALESCE(data->'questions', '[]'::jsonb))
            )), '[]'::jsonb) FROM cbt_docs WHERE collection = 'banks') AS banks_meta,
-           (SELECT COALESCE(jsonb_agg(data ORDER BY
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object(
+             'id', data->>'id',
+             'examId', data->>'examId',
+             'status', data->>'status',
+             'startedAt', data->>'startedAt',
+             'endsAt', data->>'endsAt',
+             'finishedAt', data->>'finishedAt',
+             'violationCount', COALESCE((data->>'violationCount')::int, 0),
+             'lastViolationReason', data->>'lastViolationReason',
+             'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+             'pgCorrect', COALESCE((data->>'pgCorrect')::int, 0),
+             'pgTotal', COALESCE((data->>'pgTotal')::int, 0)
+           ) ORDER BY
              CASE WHEN data->>'status' = 'SEDANG_UJIAN' THEN 2 WHEN data->>'status' = 'TERBLOKIR' THEN 1 ELSE 0 END ASC,
              COALESCE(data->>'startedAt', '') ASC
            ), '[]'::jsonb) FROM cbt_docs WHERE collection = 'sessions' AND data->>'studentId' = $1) AS sessions,
@@ -1518,6 +1552,12 @@ export async function dbPgGetStudentMaterialsContext(studentId: string): Promise
   }
 }
 
+export interface PgBankQuestionSpec {
+  id: string;
+  type: 'PG' | 'ESAI';
+  availableKeys: ('A' | 'B' | 'C' | 'D' | 'E')[];
+}
+
 export async function dbPgGetStartExamContext(
   studentId: string,
   examId: string
@@ -1525,7 +1565,8 @@ export async function dbPgGetStartExamContext(
   maintenanceMode: boolean;
   student: Record<string, unknown> | null;
   exam: Record<string, unknown> | null;
-  bank: Record<string, unknown> | null;
+  questionSpecs: PgBankQuestionSpec[];
+  totalQuestions: number;
   session: Record<string, unknown> | null;
 } | null> {
   if (!getIsUsingPostgres() || !pgPool) return null;
@@ -1537,23 +1578,63 @@ export async function dbPgGetStartExamContext(
         maintenance_mode: boolean;
         student_data: Record<string, unknown> | null;
         exam_data: Record<string, unknown> | null;
-        bank_data: Record<string, unknown> | null;
+        total_questions: number;
+        question_specs: PgBankQuestionSpec[];
         session_data: Record<string, unknown> | null;
       }>(
-        `SELECT
+        `WITH existing_sess AS (
+           SELECT data
+           FROM cbt_docs
+           WHERE collection = 'sessions' AND data->>'studentId' = $1 AND data->>'examId' = $2
+           ORDER BY CASE WHEN data->>'status' = 'SEDANG_UJIAN' THEN 0 WHEN data->>'status' = 'TERBLOKIR' THEN 1 ELSE 2 END ASC,
+                    COALESCE(data->>'startedAt', '') DESC
+           LIMIT 1
+         ),
+         target_exam AS (
+           SELECT data FROM cbt_docs WHERE collection = 'exams' AND id = $2 LIMIT 1
+         ),
+         target_bank AS (
+           SELECT b.data
+           FROM cbt_docs b
+           JOIN target_exam e ON b.id = e.data->>'bankId'
+           WHERE b.collection = 'banks'
+           LIMIT 1
+         )
+         SELECT
            EXISTS(SELECT 1 FROM cbt_docs WHERE collection = 'settings' AND id = 'main') AS has_settings,
            COALESCE((SELECT (data->>'maintenanceMode')::boolean FROM cbt_docs WHERE collection = 'settings' AND id = 'main' LIMIT 1), false) AS maintenance_mode,
-           (SELECT data FROM cbt_docs WHERE collection = 'students' AND id = $1 LIMIT 1) AS student_data,
-           (SELECT data FROM cbt_docs WHERE collection = 'exams' AND id = $2 LIMIT 1) AS exam_data,
-           (SELECT b.data FROM cbt_docs b
-            JOIN cbt_docs e ON e.collection = 'exams' AND e.id = $2
-            WHERE b.collection = 'banks' AND b.id = e.data->>'bankId'
-            LIMIT 1) AS bank_data,
-           (SELECT data FROM cbt_docs
-            WHERE collection = 'sessions' AND data->>'studentId' = $1 AND data->>'examId' = $2
-            ORDER BY CASE WHEN data->>'status' = 'SEDANG_UJIAN' THEN 0 WHEN data->>'status' = 'TERBLOKIR' THEN 1 ELSE 2 END ASC,
-                     COALESCE(data->>'startedAt', '') DESC
-            LIMIT 1) AS session_data`,
+           (SELECT jsonb_build_object(
+              'id', data->>'id',
+              'nis', COALESCE(data->>'nis', ''),
+              'name', COALESCE(data->>'name', ''),
+              'className', COALESCE(data->>'className', ''),
+              'room', COALESCE(data->>'room', '')
+            ) FROM cbt_docs WHERE collection = 'students' AND id = $1 LIMIT 1) AS student_data,
+           (SELECT data FROM target_exam) AS exam_data,
+           COALESCE((SELECT jsonb_array_length(COALESCE(data->'questions', '[]'::jsonb)) FROM target_bank), 0)::int AS total_questions,
+           CASE
+             WHEN EXISTS (SELECT 1 FROM existing_sess) THEN '[]'::jsonb
+             ELSE COALESCE((
+               SELECT jsonb_agg(jsonb_build_object(
+                 'id', q->>'id',
+                 'type', COALESCE(q->>'type', 'PG'),
+                 'availableKeys', (
+                   SELECT COALESCE(jsonb_agg(k), '[]'::jsonb)
+                   FROM (VALUES
+                     ('A', COALESCE(q->>'optionA', '')),
+                     ('B', COALESCE(q->>'optionB', '')),
+                     ('C', COALESCE(q->>'optionC', '')),
+                     ('D', COALESCE(q->>'optionD', '')),
+                     ('E', COALESCE(q->>'optionE', ''))
+                   ) AS opt(k, val)
+                   WHERE btrim(opt.val) <> ''
+                 )
+               ))
+               FROM target_bank tb,
+                    jsonb_array_elements(COALESCE(tb.data->'questions', '[]'::jsonb)) AS q
+             ), '[]'::jsonb)
+           END AS question_specs,
+           (SELECT data FROM existing_sess) AS session_data`,
         [studentId, examId]
       );
       const row = rows[0];
@@ -1562,8 +1643,202 @@ export async function dbPgGetStartExamContext(
         maintenanceMode: Boolean(row.maintenance_mode),
         student: row.student_data || null,
         exam: row.exam_data || null,
-        bank: row.bank_data || null,
+        totalQuestions: Number(row.total_questions || 0),
+        questionSpecs: Array.isArray(row.question_specs) ? row.question_specs : [],
         session: row.session_data || null,
+      };
+    });
+  } catch (err) {
+    if (pgFailedOver || shouldFailoverPgError(err)) {
+      activatePgFailover(err);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function dbPgGetStudentQuestionsRange(params: {
+  studentId: string;
+  sessionId: string;
+  offset: number;
+  limit: number;
+}): Promise<
+  | { kind: 'not_found' }
+  | { kind: 'finished' }
+  | {
+      kind: 'ok';
+      totalQuestions: number;
+      items: {
+        id: string;
+        displayNumber: number;
+        type: 'PG' | 'ESAI';
+        text: string;
+        optionA: string;
+        optionB: string;
+        optionC: string;
+        optionD: string;
+        optionE: string;
+        optionOrder: ('A' | 'B' | 'C' | 'D' | 'E')[];
+      }[];
+    }
+  | null
+> {
+  if (!getIsUsingPostgres() || !pgPool) return null;
+  try {
+    return await withPgRetry(async () => {
+      await ensurePgSchema();
+      const safeOffset = Math.max(0, Math.floor(params.offset));
+      const safeLimit = Math.min(10, Math.max(1, Math.floor(params.limit)));
+
+      const { rows } = await pgPool!.query<{
+        status: string | null;
+        total_questions: number;
+        items: {
+          id: string;
+          displayNumber: number;
+          type: 'PG' | 'ESAI';
+          text: string;
+          optionA: string;
+          optionB: string;
+          optionC: string;
+          optionD: string;
+          optionE: string;
+          optionOrder: ('A' | 'B' | 'C' | 'D' | 'E')[];
+        }[];
+      }>(
+        `WITH sess AS (
+           SELECT data
+           FROM cbt_docs
+           WHERE collection = 'sessions' AND id = $1 AND data->>'studentId' = $2
+           LIMIT 1
+         ),
+         ex AS (
+           SELECT e.data->>'bankId' AS bank_id
+           FROM cbt_docs e
+           JOIN sess s ON e.id = s.data->>'examId'
+           WHERE e.collection = 'exams'
+           LIMIT 1
+         ),
+         sliced_ids AS (
+           SELECT qid, ord::int AS display_number
+           FROM sess s,
+                jsonb_array_elements_text(COALESCE(s.data->'questionOrder', '[]'::jsonb)) WITH ORDINALITY AS t(qid, ord)
+           WHERE s.data->>'status' <> 'SELESAI'
+             AND ord > $3::int
+             AND ord <= ($3::int + $4::int)
+         ),
+         matched_questions AS (
+           SELECT
+             si.display_number,
+             q->>'id' AS id,
+             COALESCE(q->>'type', 'PG') AS type,
+             COALESCE(q->>'text', '') AS text,
+             COALESCE(q->>'optionA', '') AS "optionA",
+             COALESCE(q->>'optionB', '') AS "optionB",
+             COALESCE(q->>'optionC', '') AS "optionC",
+             COALESCE(q->>'optionD', '') AS "optionD",
+             COALESCE(q->>'optionE', '') AS "optionE",
+             COALESCE((SELECT s.data->'optionOrders'->(q->>'id') FROM sess s LIMIT 1), '["A","B","C","D","E"]'::jsonb) AS "optionOrder"
+           FROM sliced_ids si
+           JOIN ex ON true
+           JOIN cbt_docs b ON b.collection = 'banks' AND b.id = ex.bank_id
+           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(b.data->'questions', '[]'::jsonb)) AS q
+           WHERE q->>'id' = si.qid
+         )
+         SELECT
+           (SELECT data->>'status' FROM sess LIMIT 1) AS status,
+           COALESCE((SELECT jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)) FROM sess LIMIT 1), 0)::int AS total_questions,
+           COALESCE((
+             SELECT jsonb_agg(jsonb_build_object(
+               'id', mq.id,
+               'displayNumber', mq.display_number,
+               'type', mq.type,
+               'text', mq.text,
+               'optionA', mq."optionA",
+               'optionB', mq."optionB",
+               'optionC', mq."optionC",
+               'optionD', mq."optionD",
+               'optionE', mq."optionE",
+               'optionOrder', mq."optionOrder"
+             ) ORDER BY mq.display_number ASC)
+             FROM matched_questions mq
+           ), '[]'::jsonb) AS items`,
+        [params.sessionId, params.studentId, safeOffset, safeLimit]
+      );
+
+      const row = rows[0];
+      if (!row?.status) {
+        return { kind: 'not_found' as const };
+      }
+      if (row.status === 'SELESAI') {
+        return { kind: 'finished' as const };
+      }
+      return {
+        kind: 'ok' as const,
+        totalQuestions: Number(row.total_questions || 0),
+        items: Array.isArray(row.items) ? row.items : [],
+      };
+    });
+  } catch (err) {
+    if (pgFailedOver || shouldFailoverPgError(err)) {
+      activatePgFailover(err);
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function dbPgGetStudentExamStatus(params: {
+  studentId: string;
+  examId: string;
+  sessionId?: string;
+}): Promise<{
+  examActive: boolean;
+  sessionStatus: string | null;
+  endsAt: string | null;
+  lastViolationReason: string | null;
+} | null> {
+  if (!getIsUsingPostgres() || !pgPool) return null;
+  try {
+    return await withPgRetry(async () => {
+      await ensurePgSchema();
+      const sessFilter = params.sessionId ? `id = $3 AND ` : '';
+      const queryParams = params.sessionId
+        ? [params.studentId, params.examId, params.sessionId]
+        : [params.studentId, params.examId];
+      const { rows } = await pgPool!.query<{
+        exam_active: boolean;
+        session_status: string | null;
+        ends_at: string | null;
+        violation_reason: string | null;
+      }>(
+        `SELECT
+           COALESCE((SELECT (data->>'isActive')::boolean FROM cbt_docs WHERE collection = 'exams' AND id = $2 LIMIT 1), false) AS exam_active,
+           s.status AS session_status,
+           s.ends_at AS ends_at,
+           s.violation_reason AS violation_reason
+         FROM (SELECT 1) AS dummy
+         LEFT JOIN LATERAL (
+           SELECT
+             data->>'status' AS status,
+             data->>'endsAt' AS ends_at,
+             data->>'lastViolationReason' AS violation_reason
+           FROM cbt_docs
+           WHERE collection = 'sessions'
+             AND ${sessFilter} data->>'studentId' = $1
+             AND data->>'examId' = $2
+           ORDER BY CASE WHEN data->>'status' = 'SEDANG_UJIAN' THEN 0 WHEN data->>'status' = 'TERBLOKIR' THEN 1 ELSE 2 END ASC,
+                    COALESCE(data->>'startedAt', '') DESC
+           LIMIT 1
+         ) s ON true`,
+        queryParams
+      );
+      const row = rows[0];
+      return {
+        examActive: Boolean(row?.exam_active),
+        sessionStatus: row?.session_status || null,
+        endsAt: row?.ends_at || null,
+        lastViolationReason: row?.violation_reason || null,
       };
     });
   } catch (err) {
@@ -1610,7 +1885,24 @@ export async function dbPgInsertOrResumeSession(params: {
              ),
              ev AS (
                INSERT INTO cbt_events (audience, event, payload)
-               SELECT 'staff', 'session:updated', data FROM ins
+               SELECT 'staff', 'session:updated', jsonb_build_object(
+                 'id', data->>'id',
+                 'examId', data->>'examId',
+                 'studentId', data->>'studentId',
+                 'studentNis', COALESCE(data->>'studentNis', ''),
+                 'studentName', COALESCE(data->>'studentName', ''),
+                 'className', COALESCE(data->>'className', ''),
+                 'room', COALESCE(data->>'room', ''),
+                 'status', data->>'status',
+                 'violationCount', COALESCE((data->>'violationCount')::int, 0),
+                 'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+                 'isOnline', COALESCE((data->>'isOnline')::boolean, true),
+                 'totalQuestions', jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)),
+                 'answeredCount', (
+                   SELECT count(*)::int FROM jsonb_each(COALESCE(data->'answers', '{}'::jsonb)) kv
+                   WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+                 )
+               ) FROM ins
              ),
              ver AS (
                INSERT INTO cbt_meta (key, value)
@@ -1658,7 +1950,24 @@ export async function dbPgInsertOrResumeSession(params: {
          ),
          ev AS (
            INSERT INTO cbt_events (audience, event, payload)
-           SELECT 'staff', 'session:updated', data FROM upd
+           SELECT 'staff', 'session:updated', jsonb_build_object(
+             'id', data->>'id',
+             'examId', data->>'examId',
+             'studentId', data->>'studentId',
+             'studentNis', COALESCE(data->>'studentNis', ''),
+             'studentName', COALESCE(data->>'studentName', ''),
+             'className', COALESCE(data->>'className', ''),
+             'room', COALESCE(data->>'room', ''),
+             'status', data->>'status',
+             'violationCount', COALESCE((data->>'violationCount')::int, 0),
+             'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+             'isOnline', COALESCE((data->>'isOnline')::boolean, true),
+             'totalQuestions', jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)),
+             'answeredCount', (
+               SELECT count(*)::int FROM jsonb_each(COALESCE(data->'answers', '{}'::jsonb)) kv
+               WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+             )
+           ) FROM upd
          ),
          ver AS (
            INSERT INTO cbt_meta (key, value)
@@ -1760,7 +2069,24 @@ export async function dbPgSaveStudentAnswers(params: {
          ),
          ev AS (
            INSERT INTO cbt_events (audience, event, payload)
-           SELECT 'staff', 'session:updated', data
+           SELECT 'staff', 'session:updated', jsonb_build_object(
+             'id', data->>'id',
+             'examId', data->>'examId',
+             'studentId', data->>'studentId',
+             'studentNis', COALESCE(data->>'studentNis', ''),
+             'studentName', COALESCE(data->>'studentName', ''),
+             'className', COALESCE(data->>'className', ''),
+             'room', COALESCE(data->>'room', ''),
+             'status', data->>'status',
+             'violationCount', COALESCE((data->>'violationCount')::int, 0),
+             'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+             'isOnline', COALESCE((data->>'isOnline')::boolean, true),
+             'totalQuestions', jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)),
+             'answeredCount', (
+               SELECT count(*)::int FROM jsonb_each(COALESCE(data->'answers', '{}'::jsonb)) kv
+               WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+             )
+           )
            FROM upd
            WHERE $6::boolean = true
          ),
@@ -1941,7 +2267,24 @@ export async function dbPgReportViolation(params: {
          ),
          ev2 AS (
            INSERT INTO cbt_events (audience, event, payload)
-           SELECT 'staff', 'session:updated', data FROM upd
+           SELECT 'staff', 'session:updated', jsonb_build_object(
+             'id', data->>'id',
+             'examId', data->>'examId',
+             'studentId', data->>'studentId',
+             'studentNis', COALESCE(data->>'studentNis', ''),
+             'studentName', COALESCE(data->>'studentName', ''),
+             'className', COALESCE(data->>'className', ''),
+             'room', COALESCE(data->>'room', ''),
+             'status', data->>'status',
+             'violationCount', COALESCE((data->>'violationCount')::int, 0),
+             'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+             'isOnline', COALESCE((data->>'isOnline')::boolean, true),
+             'totalQuestions', jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)),
+             'answeredCount', (
+               SELECT count(*)::int FROM jsonb_each(COALESCE(data->'answers', '{}'::jsonb)) kv
+               WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+             )
+           ) FROM upd
          ),
          ver AS (
            INSERT INTO cbt_meta (key, value)
@@ -1998,9 +2341,11 @@ export async function dbPgFinishStudentSession(params: {
   studentId: string;
   clientAnswersPatch: Record<string, { questionId: string; answer: string; isDoubtful: boolean; updatedAt: string }> | null;
   nowIso: string;
+  enforceDeadline?: boolean;
   scoreSession: (session: Record<string, unknown>, bank: Record<string, unknown> | undefined) => Record<string, unknown>;
 }): Promise<
   | { kind: 'not_found' }
+  | { kind: 'expired' }
   | {
       kind: 'finished';
       session: Record<string, unknown>;
@@ -2017,7 +2362,36 @@ export async function dbPgFinishStudentSession(params: {
       const hasClientPatch = Boolean(params.clientAnswersPatch && Object.keys(params.clientAnswersPatch).length > 0);
       const patchJson = hasClientPatch ? sanitizeJsonForPg(params.clientAnswersPatch) : '{}';
 
-      // Step 1: Merge any client-side pending/unsynced answers atomically if still SEDANG_UJIAN,
+      // Step 1: Load session + exam to validate server-side duration before accepting final answers.
+      const { rows: preRows } = await pgPool!.query<{
+        session_data: Record<string, unknown> | null;
+        exam_data: Record<string, unknown> | null;
+      }>(
+        `SELECT
+           s.data AS session_data,
+           (SELECT e.data FROM cbt_docs e WHERE e.collection = 'exams' AND e.id = s.data->>'examId' LIMIT 1) AS exam_data
+         FROM cbt_docs s
+         WHERE s.collection = 'sessions' AND s.id = $1 AND s.data->>'studentId' = $2
+         LIMIT 1`,
+        [params.sessionId, params.studentId]
+      );
+      const pre = preRows[0];
+      if (!pre?.session_data) {
+        return { kind: 'not_found' as const };
+      }
+
+      if (params.enforceDeadline && pre.session_data.status !== 'SELESAI') {
+        const startedMs = Date.parse(String(pre.session_data.startedAt || ''));
+        const finishedMs = Date.parse(params.nowIso);
+        const durationMin = Math.max(1, Number(pre.exam_data?.durationMinutes || 60));
+        const extraMin = Math.max(0, Number(pre.session_data.extraMinutes || 0));
+        const allowedMs = (durationMin + extraMin) * 60_000 + 30_000;
+        if (Number.isFinite(startedMs) && Number.isFinite(finishedMs) && finishedMs - startedMs > allowedMs) {
+          return { kind: 'expired' as const };
+        }
+      }
+
+      // Step 2: Merge any client-side pending/unsynced answers atomically if still SEDANG_UJIAN,
       // and read back the authoritative session, exam, and bank from PG.
       const { rows: loadRows } = await pgPool!.query<{
         session_data: Record<string, unknown> | null;
@@ -2096,7 +2470,7 @@ export async function dbPgFinishStudentSession(params: {
       session.isOnline = false;
       const scored = params.scoreSession(session, bank);
 
-      // Step 2: Patch ONLY finish/score fields via JSONB || so answers are preserved intact.
+      // Step 3: Patch ONLY finish/score fields via JSONB || so answers are preserved intact.
       const scorePatch = sanitizeJsonForPg({
         status: 'SELESAI',
         finishedAt: scored.finishedAt,
@@ -2121,7 +2495,24 @@ export async function dbPgFinishStudentSession(params: {
          ),
          ev1 AS (
            INSERT INTO cbt_events (audience, event, payload)
-           SELECT 'staff', 'session:updated', data FROM upd
+           SELECT 'staff', 'session:updated', jsonb_build_object(
+             'id', data->>'id',
+             'examId', data->>'examId',
+             'studentId', data->>'studentId',
+             'studentNis', COALESCE(data->>'studentNis', ''),
+             'studentName', COALESCE(data->>'studentName', ''),
+             'className', COALESCE(data->>'className', ''),
+             'room', COALESCE(data->>'room', ''),
+             'status', data->>'status',
+             'violationCount', COALESCE((data->>'violationCount')::int, 0),
+             'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+             'isOnline', COALESCE((data->>'isOnline')::boolean, false),
+             'totalQuestions', jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)),
+             'answeredCount', (
+               SELECT count(*)::int FROM jsonb_each(COALESCE(data->'answers', '{}'::jsonb)) kv
+               WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+             )
+           ) FROM upd
          ),
          ev2 AS (
            INSERT INTO cbt_events (audience, event, payload)
@@ -2207,7 +2598,24 @@ export async function dbPgStudentHeartbeat(params: {
          ),
          ev AS (
            INSERT INTO cbt_events (audience, event, payload)
-           SELECT 'staff', 'session:updated', u.data
+           SELECT 'staff', 'session:updated', jsonb_build_object(
+             'id', u.data->>'id',
+             'examId', u.data->>'examId',
+             'studentId', u.data->>'studentId',
+             'studentNis', COALESCE(u.data->>'studentNis', ''),
+             'studentName', COALESCE(u.data->>'studentName', ''),
+             'className', COALESCE(u.data->>'className', ''),
+             'room', COALESCE(u.data->>'room', ''),
+             'status', u.data->>'status',
+             'violationCount', COALESCE((u.data->>'violationCount')::int, 0),
+             'finalScore', COALESCE((u.data->>'finalScore')::numeric, 0),
+             'isOnline', COALESCE((u.data->>'isOnline')::boolean, true),
+             'totalQuestions', jsonb_array_length(COALESCE(u.data->'questionOrder', '[]'::jsonb)),
+             'answeredCount', (
+               SELECT count(*)::int FROM jsonb_each(COALESCE(u.data->'answers', '{}'::jsonb)) kv
+               WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+             )
+           )
            FROM upd u, flags f
            WHERE $5::boolean = true OR f.changed = true
          ),
@@ -2266,7 +2674,24 @@ export async function dbPgMarkStaleSessionsOffline(cutoffIso: string): Promise<{
          ),
          ev AS (
            INSERT INTO cbt_events (audience, event, payload)
-           SELECT 'staff', 'session:updated', data FROM upd
+           SELECT 'staff', 'session:updated', jsonb_build_object(
+             'id', data->>'id',
+             'examId', data->>'examId',
+             'studentId', data->>'studentId',
+             'studentNis', COALESCE(data->>'studentNis', ''),
+             'studentName', COALESCE(data->>'studentName', ''),
+             'className', COALESCE(data->>'className', ''),
+             'room', COALESCE(data->>'room', ''),
+             'status', data->>'status',
+             'violationCount', COALESCE((data->>'violationCount')::int, 0),
+             'finalScore', COALESCE((data->>'finalScore')::numeric, 0),
+             'isOnline', COALESCE((data->>'isOnline')::boolean, false),
+             'totalQuestions', jsonb_array_length(COALESCE(data->'questionOrder', '[]'::jsonb)),
+             'answeredCount', (
+               SELECT count(*)::int FROM jsonb_each(COALESCE(data->'answers', '{}'::jsonb)) kv
+               WHERE btrim(COALESCE(kv.value->>'answer', '')) <> ''
+             )
+           ) FROM upd
          ),
          ver AS (
            INSERT INTO cbt_meta (key, value)

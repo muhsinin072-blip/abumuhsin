@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { BanksResponse, ExamsResponse } from '../../lib/api';
 import type { ExamSchedule, QuestionBank } from '../../types/cbt';
 
@@ -48,21 +48,6 @@ export const JadwalUjianManager: React.FC = () => {
 
   useEffect(() => {
     loadData();
-    const ws = createCbtWebSocket((event, payload) => {
-      if (event === 'sync:exams' || event === 'sync:banks') {
-        loadData(true);
-      } else if (event === 'token:rotated' && payload) {
-        const { examId, token, tokenUpdatedAt } = payload as {
-          examId: string;
-          token: string;
-          tokenUpdatedAt: string;
-        };
-        setExams((prev) =>
-          prev.map((e) => (e.id === examId ? { ...e, token, tokenUpdatedAt } : e))
-        );
-      }
-    });
-    return () => ws.close();
   }, [loadData]);
 
   const handleCreateExam = async (e: React.FormEvent) => {

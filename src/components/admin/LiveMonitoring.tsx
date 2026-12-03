@@ -55,7 +55,9 @@ export const LiveMonitoring: React.FC = () => {
           const updated = payload as ExamSession;
           setSessions((prev) => {
             const exists = prev.some((s) => s.id === updated.id);
-            return exists ? prev.map((s) => (s.id === updated.id ? updated : s)) : [updated, ...prev];
+            return exists
+              ? prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s))
+              : [updated, ...prev];
           });
         } else if (event === 'session:removed') {
           const { sessionId } = payload as { sessionId: string };
@@ -263,10 +265,13 @@ export const LiveMonitoring: React.FC = () => {
                   </tr>
                 ) : (
                   filteredSessions.map((s) => {
-                    const answeredCount = Object.values(s.answers || {}).filter(
-                      (a) => a.answer && a.answer.trim().length > 0
-                    ).length;
-                    const totalQ = s.questionOrder.length || 1;
+                    const answeredCount =
+                      typeof s.answeredCount === 'number'
+                        ? s.answeredCount
+                        : Object.values(s.answers || {}).filter(
+                            (a) => a.answer && a.answer.trim().length > 0
+                          ).length;
+                    const totalQ = s.totalQuestions ?? s.questionOrder?.length ?? 1;
                     return (
                       <tr key={s.id} className={s.status === 'TERBLOKIR' ? 'bg-red-50/50' : ''}>
                         <td className="py-3 px-3.5">
@@ -302,7 +307,7 @@ export const LiveMonitoring: React.FC = () => {
                           ) : (
                             <span className="inline-flex items-center gap-1 font-bold text-emerald-700">
                               <CheckCircle2 className="w-3.5 h-3.5" />
-                              SELESAI ({s.finalScore.toFixed(0)})
+                              SELESAI ({(s.finalScore ?? 0).toFixed(0)})
                             </span>
                           )}
                         </td>

@@ -155,6 +155,8 @@ export interface ExamSession {
   finalScore: number;
   isOnline: boolean;
   lastHeartbeatAt: string;
+  totalQuestions?: number;
+  answeredCount?: number;
 }
 
 export interface ViolationLog {
@@ -219,7 +221,6 @@ export interface SanitizedQuestion {
   type: QuestionType;
   text: string;
   options: { key: 'A' | 'B' | 'C' | 'D' | 'E'; originalKey: 'A' | 'B' | 'C' | 'D' | 'E'; text: string }[];
-  weight: number;
 }
 
 export type AttendanceStatus = 'HADIR' | 'TERLAMBAT' | 'IZIN' | 'ALPA';

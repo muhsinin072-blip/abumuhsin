@@ -9,7 +9,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { BanksResponse, TeacherListItem, TeachersResponse } from '../../lib/api';
 import { downloadQuestionTemplate, parseQuestionExcel } from '../../lib/excel';
 import type { ParsedExcelQuestion } from '../../lib/excel';
@@ -103,12 +103,6 @@ export const BankSoalManager: React.FC<BankSoalManagerProps> = ({
 
   useEffect(() => {
     loadBanks();
-    const ws = createCbtWebSocket((event) => {
-      if (event === 'sync:banks' || event === 'sync:teachers') {
-        loadBanks(true);
-      }
-    });
-    return () => ws.close();
   }, [loadBanks]);
 
   const selectedBank = banks.find((b) => b.id === selectedBankId) || null;

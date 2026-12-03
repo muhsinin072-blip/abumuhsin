@@ -11,7 +11,7 @@ import {
   Upload,
   UserX,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { TeacherListItem, TeachersResponse } from '../../lib/api';
 import { downloadTeacherTemplate, parseTeacherExcel } from '../../lib/excel';
 
@@ -57,12 +57,6 @@ export const TeachersManager: React.FC = () => {
 
   useEffect(() => {
     loadTeachers();
-    const ws = createCbtWebSocket((event) => {
-      if (event === 'sync:teachers' || event === 'sync:banks' || event === 'sync:exams') {
-        loadTeachers(true);
-      }
-    });
-    return () => ws.close();
   }, [loadTeachers]);
 
   const openModal = (teacher?: TeacherListItem) => {

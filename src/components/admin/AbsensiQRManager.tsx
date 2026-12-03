@@ -24,7 +24,7 @@ import {
   UserCheck,
   XCircle,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { AdminAttendanceResponse, PurgeDatabaseResponse } from '../../lib/api';
 import { exportAttendanceCSV } from '../../lib/csv';
 import { exportAttendanceExcel } from '../../lib/excel';
@@ -322,36 +322,8 @@ export const AbsensiQRManager: React.FC<AbsensiQRManagerProps> = ({ userRole = '
     setScanDate(today);
   };
 
-  // Real-time WebSocket updates for Attendance across daily/weekly/monthly range
-  useEffect(() => {
-    const ws = createCbtWebSocket((event, payload) => {
-      if (event === 'attendance:recorded') {
-        const rec = payload as AttendanceRecord;
-        const inRange =
-          rec.date >= activeRange.startDate && rec.date <= activeRange.endDate;
-        const matchExam = selectedExamId === 'ALL' || rec.examId === selectedExamId;
-        if (inRange && matchExam) {
-          setRecords((prev) =>
-            prev.some((r) => r.id === rec.id) ? prev : [rec, ...prev]
-          );
-        }
-      } else if (event === 'attendance:updated') {
-        const rec = payload as AttendanceRecord;
-        setRecords((prev) => prev.map((r) => (r.id === rec.id ? rec : r)));
-      } else if (event === 'attendance:removed') {
-        const { id } = payload as { id: string };
-        setRecords((prev) => prev.filter((r) => r.id !== id));
-      } else if (
-        event === 'sync:students' ||
-        event === 'sync:exams' ||
-        event === 'sync:settings' ||
-        event === 'sync:attendance'
-      ) {
-        void loadAttendance();
-      }
-    });
-    return () => ws.close();
-  }, [activeRange.endDate, activeRange.startDate, loadAttendance, selectedExamId]);
+  // Real-time background polling disabled to conserve database egress;
+  // QR scans update local records immediately and manual Refresh reloads full list.
 
   const submitQrScan = useCallback(
     async (qrPayload: string, method: 'QR_CAMERA' | 'QR_IMAGE' | 'MANUAL') => {

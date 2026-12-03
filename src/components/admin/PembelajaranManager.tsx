@@ -17,7 +17,7 @@ import {
   Video,
   X,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { MaterialsResponse } from '../../lib/api';
 import type { LearningMaterial, LearningMaterialType, UserRole } from '../../types/cbt';
 
@@ -116,12 +116,6 @@ export const PembelajaranManager: React.FC<PembelajaranManagerProps> = ({
 
   useEffect(() => {
     loadMaterials();
-    const ws = createCbtWebSocket((event) => {
-      if (event === 'sync:materials' || event === 'sync:students' || event === 'sync:teachers') {
-        loadMaterials(true);
-      }
-    });
-    return () => ws.close();
   }, [loadMaterials]);
 
   const openCreateModal = () => {

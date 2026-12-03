@@ -19,7 +19,7 @@ import {
   Volume2,
   X,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type {
   StartExamResponse,
   StudentExamListItem,
@@ -35,6 +35,8 @@ interface StudentDashboardProps {
   schoolLogo?: string;
   onLogout: () => void;
 }
+
+const ACTIVE_EXAM_STORAGE_KEY = 'candycbt_active_exam_id';
 
 export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   user,
@@ -99,16 +101,35 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   }, []);
 
   useEffect(() => {
-    loadExams();
-    const ws = createCbtWebSocket((event, payload) => {
-      if (event === 'exams:updated' || event === 'materials:updated' || event === 'admin:command') {
-        loadExams(true);
-      } else if (event === 'admin:broadcast' && payload) {
-        const noticeItem = payload as BroadcastNotice;
-        setBroadcasts((prev) => [noticeItem, ...prev.slice(0, 4)]);
+    let cancelled = false;
+    const initDashboard = async () => {
+      await loadExams();
+      if (cancelled) return;
+      try {
+        const storedExamId = window.sessionStorage.getItem(ACTIVE_EXAM_STORAGE_KEY);
+        if (storedExamId) {
+          const res = await apiFetch<StartExamResponse>(`/api/student/exams/${storedExamId}/start`, {
+            method: 'POST',
+            body: JSON.stringify({ token: '' }),
+          });
+          if (!cancelled && res?.session?.status !== 'SELESAI') {
+            setActiveExamData(res);
+          } else {
+            window.sessionStorage.removeItem(ACTIVE_EXAM_STORAGE_KEY);
+          }
+        }
+      } catch {
+        try {
+          window.sessionStorage.removeItem(ACTIVE_EXAM_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
       }
-    });
-    return () => ws.close();
+    };
+    void initDashboard();
+    return () => {
+      cancelled = true;
+    };
   }, [loadExams]);
 
   const handleConfirmStart = async (e: React.FormEvent) => {
@@ -124,6 +145,11 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
           token: needsToken ? tokenInput.trim().toUpperCase() : '',
         }),
       });
+      try {
+        window.sessionStorage.setItem(ACTIVE_EXAM_STORAGE_KEY, selectedExam.id);
+      } catch {
+        // ignore storage errors
+      }
       document.documentElement.requestFullscreen?.().catch(() => undefined);
       setSelectedExam(null);
       setActiveExamData(res);
@@ -142,10 +168,20 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
         schoolLogo={schoolLogo}
         initialData={activeExamData}
         onExitToDashboard={() => {
+          try {
+            window.sessionStorage.removeItem(ACTIVE_EXAM_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
           setActiveExamData(null);
           loadExams();
         }}
         onForceLogout={() => {
+          try {
+            window.sessionStorage.removeItem(ACTIVE_EXAM_STORAGE_KEY);
+          } catch {
+            // ignore
+          }
           setActiveExamData(null);
           onLogout();
         }}

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Download, Layers, Plus, Printer, Search, Trash2, Upload, X } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { StudentsResponse } from '../../lib/api';
 import { downloadStudentTemplate, parseStudentExcel } from '../../lib/excel';
 import { generateParticipantCardsPDF } from '../../lib/pdf';
@@ -54,12 +54,6 @@ export const PesertaManager: React.FC<PesertaManagerProps> = ({ settings }) => {
 
   useEffect(() => {
     loadStudents();
-    const ws = createCbtWebSocket((event) => {
-      if (event === 'sync:students') {
-        loadStudents(true);
-      }
-    });
-    return () => ws.close();
   }, [loadStudents]);
 
   const classes = useMemo(

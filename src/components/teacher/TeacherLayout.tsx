@@ -15,12 +15,13 @@ import {
   Menu,
   NotebookPen,
   QrCode,
+  RefreshCw,
   ShieldAlert,
   UserCog,
   Users,
   X,
 } from 'lucide-react';
-import { apiFetch, createCbtWebSocket } from '../../lib/api';
+import { apiFetch } from '../../lib/api';
 import type { AdminDashboardResponse } from '../../lib/api';
 import { applyCbtTheme } from '../../lib/theme';
 import type { AuthUser, SchoolSettings } from '../../types/cbt';
@@ -249,25 +250,10 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
   }, [activeTab, dashboard, mobileMenuOpen, syncMenuScroll, syncMobileMenuScroll, syncDashScroll]);
 
   useEffect(() => {
-    loadDashboard();
-    const ws = createCbtWebSocket((event, payload) => {
-      if (event === 'sync:settings' && payload && typeof payload === 'object') {
-        handleSettingsUpdate(payload as Partial<SchoolSettings>);
-      } else if (
-        event === 'sync:banks' ||
-        event === 'sync:exams' ||
-        event === 'sync:results' ||
-        event === 'session:updated' ||
-        event === 'session:removed' ||
-        event === 'violation:logged' ||
-        event === 'token:rotated' ||
-        event === 'sync:teachers'
-      ) {
-        loadDashboard();
-      }
-    });
-    return () => ws.close();
-  }, [loadDashboard, handleSettingsUpdate]);
+    if (activeTab === 'overview') {
+      loadDashboard();
+    }
+  }, [activeTab, loadDashboard]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -656,7 +642,17 @@ export const TeacherLayout: React.FC<TeacherLayoutProps> = ({
                     {settings.academicYear} ({settings.semester})
                   </p>
                 </div>
-                <LiveClockDate variant="card" />
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <LiveClockDate variant="card" />
+                  <button
+                    type="button"
+                    onClick={() => void loadDashboard()}
+                    className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-slate-300/80 bg-white/90 hover:bg-slate-50 text-sm font-semibold text-slate-700 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    Refresh
+                  </button>
+                </div>
               </div>
 
               {dashboard && (

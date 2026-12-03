@@ -28,18 +28,19 @@ import {
   dbPgFinishStudentSession,
   dbPgGetPublicInfo,
   dbPgGetStartExamContext,
+  dbPgGetStudentExamStatus,
   dbPgGetStudentExamsContext,
   dbPgGetStudentMaterialsContext,
+  dbPgGetStudentQuestionsRange,
   dbPgInsertOrResumeSession,
-  dbPgMarkStaleSessionsOffline,
   dbPgReportViolation,
   dbPgResetZeroSessions,
   dbPgSaveStudentAnswers,
   dbPgStudentHeartbeat,
   dbPgStudentLoginLookup,
   dbPollEventsAfter,
-  dbTouchPresence,
   getIsUsingPostgres,
+  type PgBankQuestionSpec,
 } from './db.ts';
 import type {
   AdminAccount,
@@ -128,27 +129,6 @@ function audiencesFor(user: TokenPayload): string[] {
   return [STAFF_AUDIENCE];
 }
 
-const PRESENCE_WRITE_MIN_MS = 30_000;
-const lastPresenceWriteAt = new Map<string, number>();
-
-async function touchPresence(user: TokenPayload): Promise<void> {
-  const key = `${user.role}:${user.sub}`;
-  const now = Date.now();
-  const prev = lastPresenceWriteAt.get(key) || 0;
-  if (now - prev < PRESENCE_WRITE_MIN_MS) {
-    return;
-  }
-  lastPresenceWriteAt.set(key, now);
-  if (lastPresenceWriteAt.size > 2000) {
-    for (const [k, ts] of lastPresenceWriteAt.entries()) {
-      if (now - ts > 120_000) {
-        lastPresenceWriteAt.delete(k);
-      }
-    }
-  }
-  await dbTouchPresence(key, user.role);
-}
-
 let lastMiddlewareMaintenanceAt = 0;
 const MAINTENANCE_INTERVAL_MS = 30_000;
 const lastDbWarnByCode = new Map<string, number>();
@@ -169,7 +149,15 @@ function isFastPathRoute(req: Request): boolean {
     return false;
   }
   const method = req.method.toUpperCase();
-  if (method === 'GET' && (req.path === '/public/info' || req.path === '/auth/me' || req.path === '/student/exams' || req.path === '/student/materials')) {
+  if (
+    method === 'GET' &&
+    (req.path === '/public/info' ||
+      req.path === '/auth/me' ||
+      req.path === '/student/exams' ||
+      req.path === '/student/materials' ||
+      /^\/student\/sessions\/[^/]+\/questions$/.test(req.path) ||
+      /^\/student\/exams\/[^/]+\/status$/.test(req.path))
+  ) {
     return true;
   }
   if (method === 'POST') {
@@ -438,15 +426,26 @@ function isAdminSetupRequired(): boolean {
   return db.admins.length === 0;
 }
 
-function buildSanitizedQuestions(session: ExamSession, bank: QuestionBank): SanitizedQuestion[] {
+function buildSanitizedQuestions(
+  session: ExamSession,
+  bank: QuestionBank,
+  offset = 0,
+  limit?: number
+): SanitizedQuestion[] {
   const qMap = new Map(bank.questions.map((q) => [q.id, q]));
   const result: SanitizedQuestion[] = [];
   const optionKeys: ('A' | 'B' | 'C' | 'D' | 'E')[] = ['A', 'B', 'C', 'D', 'E'];
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const endIdx =
+    typeof limit === 'number' && limit > 0
+      ? Math.min(session.questionOrder.length, safeOffset + Math.floor(limit))
+      : session.questionOrder.length;
 
-  session.questionOrder.forEach((qId, idx) => {
+  for (let idx = safeOffset; idx < endIdx; idx++) {
+    const qId = session.questionOrder[idx];
     const q = qMap.get(qId);
     if (!q) {
-      return;
+      continue;
     }
     const order = session.optionOrders[q.id] || optionKeys;
     const rawOptions: Record<'A' | 'B' | 'C' | 'D' | 'E', string> = {
@@ -474,9 +473,8 @@ function buildSanitizedQuestions(session: ExamSession, bank: QuestionBank): Sani
       type: q.type,
       text: q.text,
       options,
-      weight: q.weight,
     });
-  });
+  }
 
   return result;
 }
@@ -1087,6 +1085,24 @@ function buildOptionOrdersForExam(
   return { questionIds, optionOrders };
 }
 
+function buildOptionOrdersFromSpecs(
+  exam: ExamSchedule,
+  specs: PgBankQuestionSpec[]
+): { questionIds: string[]; optionOrders: Record<string, ('A' | 'B' | 'C' | 'D' | 'E')[]> } {
+  const questionIds = exam.randomizeQuestions
+    ? shuffleArray(specs.map((q) => q.id))
+    : specs.map((q) => q.id);
+
+  const optionOrders: Record<string, ('A' | 'B' | 'C' | 'D' | 'E')[]> = {};
+  for (const q of specs) {
+    if (q.type === 'PG') {
+      const availableKeys = Array.isArray(q.availableKeys) ? q.availableKeys : [];
+      optionOrders[q.id] = exam.randomizeOptions ? shuffleArray(availableKeys) : availableKeys;
+    }
+  }
+  return { questionIds, optionOrders };
+}
+
 function scoreSessionRecord(
   sess: Record<string, unknown>,
   bank: Record<string, unknown> | undefined
@@ -1301,8 +1317,7 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
         res.status(403).json({ error: `Ujian ini tidak dijadwalkan untuk kelas Anda (${student.className}).` });
         return;
       }
-      const bank = pgCtx.bank as QuestionBank | null;
-      if (!bank || !Array.isArray(bank.questions) || bank.questions.length === 0) {
+      if (pgCtx.totalQuestions === 0) {
         res.status(400).json({ error: 'Bank soal ujian ini belum memiliki butir soal.' });
         return;
       }
@@ -1323,7 +1338,7 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
           res.status(400).json({ error: 'Token Ujian tidak sesuai. Periksa token terbaru dari Proktor.' });
           return;
         }
-        const { questionIds, optionOrders } = buildOptionOrdersForExam(exam, bank);
+        const { questionIds, optionOrders } = buildOptionOrdersFromSpecs(exam, pgCtx.questionSpecs);
         const endsAtMs = nowMs + exam.durationMinutes * 60 * 1000;
         const newSession: ExamSession = {
           id: `sess-${crypto.randomUUID()}`,
@@ -1343,7 +1358,7 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
           extraMinutes: 0,
           violationCount: 0,
           pgCorrect: 0,
-          pgTotal: bank.questions.filter((q) => q.type === 'PG').length,
+          pgTotal: pgCtx.questionSpecs.filter((q) => q.type === 'PG').length,
           pgScore: 0,
           essayScore: 0,
           finalScore: 0,
@@ -1380,13 +1395,16 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
             status: session.status,
             answers: session.answers || {},
             currentQuestionIndex: session.currentQuestionIndex || 0,
+            totalQuestions: session.questionOrder?.length || pgCtx.totalQuestions,
             startedAt: session.startedAt,
             endsAt: session.endsAt,
+            extraMinutes: session.extraMinutes || 0,
             violationCount: session.violationCount || 0,
             lastViolationReason: session.lastViolationReason,
           },
           exam: {
             id: exam.id,
+            bankId: exam.bankId,
             title: exam.title,
             subject: exam.subject,
             durationMinutes: exam.durationMinutes,
@@ -1394,7 +1412,6 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
             maxViolations: exam.maxViolations,
             showScoreAfterFinish: exam.showScoreAfterFinish,
           },
-          questions: buildSanitizedQuestions(session, bank),
         });
         return;
       }
@@ -1486,13 +1503,16 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
           status: session.status,
           answers: session.answers,
           currentQuestionIndex: session.currentQuestionIndex,
+          totalQuestions: session.questionOrder.length,
           startedAt: session.startedAt,
           endsAt: session.endsAt,
+          extraMinutes: session.extraMinutes || 0,
           violationCount: session.violationCount,
           lastViolationReason: session.lastViolationReason,
         },
         exam: {
           id: exam.id,
+          bankId: exam.bankId,
           title: exam.title,
           subject: exam.subject,
           durationMinutes: exam.durationMinutes,
@@ -1500,7 +1520,153 @@ app.post('/api/student/exams/:examId/start', requireAuth, requireStudent, async 
           maxViolations: exam.maxViolations,
           showScoreAfterFinish: exam.showScoreAfterFinish,
         },
-        questions: buildSanitizedQuestions(session, bank),
+      });
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Paginated 10-by-10 (.range) sanitized question fetch — NEVER sends correctAnswer, pembahasan, or weight/score
+app.get('/api/student/sessions/:sessionId/questions', requireAuth, requireStudent, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const rawOffset = Number(req.query.offset);
+    const rawLimit = Number(req.query.limit);
+    const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.floor(rawOffset) : 0;
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(10, Math.floor(rawLimit)) : 10;
+    const optionKeys: ('A' | 'B' | 'C' | 'D' | 'E')[] = ['A', 'B', 'C', 'D', 'E'];
+
+    const pgRange = await dbPgGetStudentQuestionsRange({
+      studentId: req.user!.sub,
+      sessionId: req.params.sessionId,
+      offset,
+      limit,
+    });
+
+    if (pgRange) {
+      if (pgRange.kind === 'not_found') {
+        res.status(404).json({ error: 'Sesi ujian tidak ditemukan.' });
+        return;
+      }
+      if (pgRange.kind === 'finished') {
+        res.status(409).json({ error: 'Ujian sudah selesai.' });
+        return;
+      }
+      const sanitized: SanitizedQuestion[] = pgRange.items.map((item) => {
+        const rawOptions: Record<'A' | 'B' | 'C' | 'D' | 'E', string> = {
+          A: item.optionA || '',
+          B: item.optionB || '',
+          C: item.optionC || '',
+          D: item.optionD || '',
+          E: item.optionE || '',
+        };
+        const order = Array.isArray(item.optionOrder) && item.optionOrder.length > 0 ? item.optionOrder : optionKeys;
+        const options =
+          item.type === 'PG'
+            ? order
+                .map((origKey, optIdx) => ({
+                  key: optionKeys[optIdx],
+                  originalKey: origKey,
+                  text: rawOptions[origKey] || '',
+                }))
+                .filter((o) => o.text.trim().length > 0)
+            : [];
+        return {
+          id: item.id,
+          displayNumber: item.displayNumber,
+          type: item.type === 'ESAI' ? 'ESAI' : 'PG',
+          text: item.text || '',
+          options,
+        };
+      });
+      res.json({
+        offset,
+        limit,
+        totalQuestions: pgRange.totalQuestions,
+        questions: sanitized,
+      });
+      return;
+    }
+
+    await runWithStore(res, () => {
+      const db = store.getDb();
+      const session = db.sessions.find(
+        (s) => s.id === req.params.sessionId && s.studentId === req.user!.sub
+      );
+      if (!session) {
+        res.status(404).json({ error: 'Sesi ujian tidak ditemukan.' });
+        return;
+      }
+      if (session.status === 'SELESAI') {
+        res.status(409).json({ error: 'Ujian sudah selesai.' });
+        return;
+      }
+      const exam = db.exams.find((e) => e.id === session.examId);
+      const bank = exam ? db.banks.find((b) => b.id === exam.bankId) : undefined;
+      if (!exam || !bank) {
+        res.status(404).json({ error: 'Bank soal ujian tidak ditemukan.' });
+        return;
+      }
+      res.json({
+        offset,
+        limit,
+        totalQuestions: session.questionOrder.length,
+        questions: buildSanitizedQuestions(session, bank, offset, limit),
+      });
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Ultra-lean 60s exam status polling (reads ONLY status/isActive & session status)
+app.get('/api/student/exams/:examId/status', requireAuth, requireStudent, async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+
+    const pgStatus = await dbPgGetStudentExamStatus({
+      studentId: req.user!.sub,
+      examId: req.params.examId,
+      sessionId: sessionId || undefined,
+    });
+
+    if (pgStatus) {
+      let status: 'aktif' | 'selesai' | 'terblokir' | 'reset' = 'aktif';
+      if (!pgStatus.sessionStatus) {
+        status = 'reset';
+      } else if (!pgStatus.examActive || pgStatus.sessionStatus === 'SELESAI') {
+        status = 'selesai';
+      } else if (pgStatus.sessionStatus === 'TERBLOKIR') {
+        status = 'terblokir';
+      }
+      res.json({
+        status,
+        sessionStatus: pgStatus.sessionStatus,
+        endsAt: pgStatus.endsAt,
+        lastViolationReason: pgStatus.lastViolationReason,
+      });
+      return;
+    }
+
+    await runWithStore(res, () => {
+      const db = store.getDb();
+      const exam = db.exams.find((e) => e.id === req.params.examId);
+      const session = sessionId
+        ? db.sessions.find((s) => s.id === sessionId && s.studentId === req.user!.sub)
+        : db.sessions.find((s) => s.examId === req.params.examId && s.studentId === req.user!.sub);
+      let status: 'aktif' | 'selesai' | 'terblokir' | 'reset' = 'aktif';
+      if (!session) {
+        status = 'reset';
+      } else if (!exam || !exam.isActive || session.status === 'SELESAI') {
+        status = 'selesai';
+      } else if (session.status === 'TERBLOKIR') {
+        status = 'terblokir';
+      }
+      res.json({
+        status,
+        sessionStatus: session?.status || null,
+        endsAt: session?.endsAt || null,
+        lastViolationReason: session?.lastViolationReason || null,
       });
     });
   } catch (err) {
@@ -1744,12 +1910,19 @@ app.post('/api/student/sessions/:sessionId/finish', requireAuth, requireStudent,
       studentId: req.user!.sub,
       clientAnswersPatch,
       nowIso,
+      enforceDeadline: true,
       scoreSession: scoreSessionRecord,
     });
 
     if (pgResult) {
       if (pgResult.kind === 'not_found') {
         res.status(404).json({ error: 'Sesi ujian tidak ditemukan.' });
+        return;
+      }
+      if (pgResult.kind === 'expired') {
+        res.status(403).json({
+          error: 'Waktu ujian telah habis (selisih waktu selesai dan waktu mulai melebihi durasi).',
+        });
         return;
       }
       const session = pgResult.session as unknown as ExamSession;
@@ -1789,6 +1962,18 @@ app.post('/api/student/sessions/:sessionId/finish', requireAuth, requireStudent,
       const bank = exam ? db.banks.find((b) => b.id === exam.bankId) : undefined;
 
       if (session.status !== 'SELESAI') {
+        const startedMs = Date.parse(session.startedAt);
+        const finishedMs = Date.parse(nowIso);
+        const durationMin = Math.max(1, exam?.durationMinutes || 60);
+        const extraMin = Math.max(0, session.extraMinutes || 0);
+        const allowedMs = (durationMin + extraMin) * 60_000 + 30_000;
+        if (Number.isFinite(startedMs) && Number.isFinite(finishedMs) && finishedMs - startedMs > allowedMs) {
+          res.status(403).json({
+            error: 'Waktu ujian telah habis (selisih waktu selesai dan waktu mulai melebihi durasi).',
+          });
+          return;
+        }
+
         if (clientAnswersPatch && session.status === 'SEDANG_UJIAN') {
           for (const entry of Object.values(clientAnswersPatch)) {
             if (!session.questionOrder.includes(entry.questionId)) continue;
@@ -3987,65 +4172,18 @@ function runMaintenance(options?: { skipSessionWrites?: boolean }): void {
   }
 }
 
-async function runPgSafeStaffMaintenance(ctx: StoreContext): Promise<void> {
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  const cutoffIso = new Date(nowMs - ONLINE_TIMEOUT_MS).toISOString();
-
-  const staleRes = await dbPgMarkStaleSessionsOffline(cutoffIso);
-  if (staleRes) {
-    for (const s of staleRes.updatedSessions) {
-      store.syncCachedSession(s as unknown as ExamSession, staleRes.version);
-    }
-  }
-
-  const expiredSessions = ctx.db.sessions.filter(
-    (s) => s.status === 'SEDANG_UJIAN' && new Date(s.endsAt).getTime() <= nowMs
-  );
-  for (const s of expiredSessions) {
-    const finRes = await dbPgFinishStudentSession({
-      sessionId: s.id,
-      studentId: s.studentId,
-      clientAnswersPatch: null,
-      nowIso,
-      scoreSession: scoreSessionRecord,
-    });
-    if (finRes && finRes.kind === 'finished') {
-      store.syncCachedSession(finRes.session as unknown as ExamSession, finRes.version);
-      ctx.events.push({
-        audience: `student:${s.studentId}`,
-        event: 'admin:command',
-        payload: { action: 'FORCE_FINISH', sessionId: s.id },
-      });
-    }
-  }
-
-  store.run(ctx, () => runMaintenance({ skipSessionWrites: true }));
-  await store.flush(ctx);
-}
-
 // ---------- REALTIME (polling replacement for WebSocket) ----------
-
-let lastStaffTickAt = 0;
 
 app.get('/api/events', requireAuth, async (req: AuthenticatedRequest, res) => {
   const user = req.user!;
+  // Realtime is disabled for students to preserve database egress.
+  if (user.role === 'student') {
+    res.json({ cursor: 0, events: [] });
+    return;
+  }
   const audiences = audiencesFor(user);
   const afterRaw = Number(req.query.after);
   try {
-    await touchPresence(user);
-
-    if (user.role !== 'student' && Date.now() - lastStaffTickAt > 30_000) {
-      lastStaffTickAt = Date.now();
-      const ctx = await store.load();
-      if (getIsUsingPostgres()) {
-        await runPgSafeStaffMaintenance(ctx);
-      } else {
-        store.run(ctx, () => runMaintenance());
-        await store.flush(ctx);
-      }
-    }
-
     const { cursor, events } = await dbPollEventsAfter(afterRaw, audiences);
     res.json({
       cursor,
